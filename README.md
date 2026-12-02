@@ -116,10 +116,10 @@ On x86-64, hardware paging only distinguishes User (Ring 3) from Supervisor (Rin
 [RING0] LAPIC periodic timer preemption enabled (vec=0x20)
 [RING0] PCI VirtIO 1.0 virtio-net at 00:02.0 (1af4:1041) BAR4 MMIO=0xfe000000 (common=0x0 notify=0x3000 dev=0x2000)
 [RING0] Intel VT-d IOMMU enabled: ver=1.0 cap=0xd2008c22260206 TES=1 FSTS=0x0 (DMA restricted to granted buffers)
-[RING0] spawned pid=1 name=nic_driver cr3=0x803000 iopl=0 iopb=None
-[RING0] spawned pid=2 name=conntrack cr3=0x81d000 iopl=0 iopb=None
-[RING0] spawned pid=3 name=posix_sandbox cr3=0x837000 iopl=0 iopb=None
-[RING0] spawned pid=4 name=fault_probe cr3=0x851000 iopl=0 iopb=None
+[RING0] spawned pid=1 name=nic_driver cr3=0x803000 iopl=0 iopb=all-deny
+[RING0] spawned pid=2 name=conntrack cr3=0x81d000 iopl=0 iopb=all-deny
+[RING0] spawned pid=3 name=posix_sandbox cr3=0x837000 iopl=0 iopb=all-deny
+[RING0] spawned pid=4 name=fault_probe cr3=0x851000 iopl=0 iopb=all-deny
 ...
 [NIC R3] VirtIO 1.0 MMIO active (IOPL=0, 0 I/O ports, ACCESS_PLATFORM=1) mac=52:54:00:12:34:56 rxq=256 txq=256
 [NIC R3] transmitted real ARP request (54 bytes) via virtio-net DMA slot=32

@@ -10,7 +10,7 @@ pub const USER_CS: u16 = 0x23; // 0x20 | RPL 3
 const TSS_SEL: u16 = 0x28;
 
 /// 64-bit TSS with an 8 KiB hardware I/O Permission Bitmap (IOPB).
-/// Every Ring 3 process runs at IOPL=0; only ports with bit=0 in `iopb` are permitted.
+/// The bitmap denies every port for the lifetime of the CPU. Ring 3 uses MMIO.
 #[repr(C, packed)]
 #[derive(Copy, Clone)]
 struct Tss {
@@ -38,7 +38,7 @@ impl Tss {
             ist: [0; 7],
             _reserved2: 0,
             _reserved3: 0,
-            iomap_base: 104,
+            iomap_base: offset_of!(Self, iopb) as u16,
             iopb: [0xFF; 8192], // default: all 65,536 I/O ports DENIED
             iopb_sentinel: 0xFF,
         }
@@ -53,9 +53,6 @@ struct GdtPtr {
 
 #[link_section = ".data.kpti"]
 static mut TSS: [Tss; MAX_CPUS] = [Tss::empty(); MAX_CPUS];
-
-static mut ACTIVE_IO_BASE: [u16; MAX_CPUS] = [0; MAX_CPUS];
-static mut ACTIVE_IO_LEN: [u16; MAX_CPUS] = [0; MAX_CPUS];
 
 #[repr(C, align(16))]
 #[derive(Copy, Clone)]
@@ -93,7 +90,6 @@ pub fn init_cpu(cpu_id: usize) {
     unsafe {
         let trap_top = trap_stack_top(cpu_id);
         TSS[cpu_id].rsp0 = trap_top;
-        TSS[cpu_id].iomap_base = offset_of!(Tss, iopb) as u16;
 
         let tss_addr = &raw const TSS[cpu_id] as u64;
         let tss_limit = (size_of::<Tss>() - 1) as u64;
@@ -139,29 +135,4 @@ pub fn init_cpu(cpu_id: usize) {
 
 pub fn init() {
     init_cpu(0);
-}
-
-/// Update the hardware TSS I/O Permission Bitmap on context switch in O(1).
-pub fn apply_iopb(cpu_id: usize, range: Option<(u16, u16)>) {
-    unsafe {
-        let iopb = &raw mut TSS[cpu_id].iopb as *mut u8;
-        if ACTIVE_IO_LEN[cpu_id] > 0 {
-            for p in ACTIVE_IO_BASE[cpu_id]..ACTIVE_IO_BASE[cpu_id].saturating_add(ACTIVE_IO_LEN[cpu_id]) {
-                let byte_idx = (p >> 3) as usize;
-                let bit = 1u8 << (p & 7);
-                *iopb.add(byte_idx) |= bit;
-            }
-            ACTIVE_IO_BASE[cpu_id] = 0;
-            ACTIVE_IO_LEN[cpu_id] = 0;
-        }
-        if let Some((base, len)) = range {
-            for p in base..base.saturating_add(len) {
-                let byte_idx = (p >> 3) as usize;
-                let bit = 1u8 << (p & 7);
-                *iopb.add(byte_idx) &= !bit;
-            }
-            ACTIVE_IO_BASE[cpu_id] = base;
-            ACTIVE_IO_LEN[cpu_id] = len;
-        }
-    }
 }
