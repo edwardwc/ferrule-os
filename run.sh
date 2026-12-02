@@ -70,5 +70,8 @@ if [ "$QEMU_STATUS" -eq 33 ]; then
     exit 0
 else
     echo "==> QEMU exited with status $QEMU_STATUS"
+    if [ "$QEMU_STATUS" -eq 0 ]; then
+        exit 1 # A reboot or shutdown without the guest success code is a failed boot.
+    fi
     exit "$QEMU_STATUS"
 fi

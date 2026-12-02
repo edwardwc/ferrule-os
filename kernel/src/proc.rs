@@ -306,6 +306,19 @@ unsafe fn schedule_next(cpu: usize, frame: &mut TrapFrame) {
         free_frames
     );
     assert!(active_user == 0, "physical frame leak detected!");
+    let processes = &*(&raw const PROCS);
+    for p in &processes[..PROC_COUNT] {
+        let expected = if p.pid == shared::PID_FAULT_PROBE {
+            p.state == ProcState::Killed && p.exit_code == 128 + 13 // expected #GP
+        } else {
+            p.state == ProcState::Exited && p.exit_code == 0
+        };
+        assert!(
+            expected,
+            "unexpected termination of {} (code {})",
+            p.name, p.exit_code
+        );
+    }
     kprintln!("[RING0] all Ring 3 services finished cleanly across {} core(s) — halting VM", smp::online_cpus());
     qemu_exit(0x10);
 }

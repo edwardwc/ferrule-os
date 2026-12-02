@@ -309,6 +309,8 @@ pub fn report_status() {
             let fsts = read_volatile(VTD_FSTS as *const u32);
             let mapped = core::ptr::read(&raw const DMA_MAPPED_PAGES);
             let unmapped = core::ptr::read(&raw const DMA_UNMAPPED_PAGES);
+            assert_eq!(fsts, 0, "VT-d fault status");
+            assert_eq!(mapped, unmapped, "unreclaimed DMA mappings");
             kprintln!(
                 "[RING0] VT-d IOMMU summary: mapped_dma_pages={} unmapped_dma_pages={} FSTS={:#x} (0 DMA faults)",
                 mapped,
