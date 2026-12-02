@@ -1,16 +1,20 @@
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 
-use core::panic::PanicInfo;
-use core::sync::atomic::Ordering;
-
-use shared::packet::{
-    ConntrackDecision, PacketPool, READY_NIC, READY_POSIX, STAGE_ALL_DONE, STAGE_CT_DONE,
-};
+#[cfg(not(test))]
+use core::{panic::PanicInfo, sync::atomic::Ordering};
+#[cfg(not(test))]
+use shared::packet::{ConntrackDecision, PacketPool, READY_NIC, READY_POSIX, STAGE_ALL_DONE, STAGE_CT_DONE};
+#[cfg(not(test))]
 use shared::syscall::{
     current_cpl, sys_cap_find_shmem, sys_exit, sys_get_pid, sys_shmem_map, sys_yield,
 };
-use shared::{uprintln, POSIX_POOL_VADDR};
+#[cfg(not(test))]
+use shared::uprintln;
+#[cfg(not(test))]
+use shared::POSIX_POOL_VADDR;
+#[cfg(test)]
+use std::println as uprintln;
 
 const MAX_FILES: usize = 16;
 const MAX_PATH: usize = 32;
@@ -18,7 +22,8 @@ const MAX_FILE_SIZE: usize = 256;
 
 #[derive(Copy, Clone)]
 struct TmpFile {
-    used: bool,
+    linked: bool,
+    open_count: usize,
     path_len: usize,
     path: [u8; MAX_PATH],
     data_len: usize,
@@ -28,7 +33,8 @@ struct TmpFile {
 impl TmpFile {
     const fn empty() -> Self {
         Self {
-            used: false,
+            linked: false,
+            open_count: 0,
             path_len: 0,
             path: [0; MAX_PATH],
             data_len: 0,
@@ -54,12 +60,9 @@ impl TmpFs {
     }
 
     fn find(&self, path: &str) -> Option<usize> {
-        for (i, f) in self.files.iter().enumerate() {
-            if f.used && f.path_str() == path {
-                return Some(i);
-            }
-        }
-        None
+        self.files
+            .iter()
+            .position(|f| f.linked && f.path_str() == path)
     }
 
     fn create_or_truncate(&mut self, path: &str, content: &[u8]) -> Result<usize, i32> {
@@ -67,23 +70,16 @@ impl TmpFs {
         if pb.len() > MAX_PATH {
             return Err(-36); // ENAMETOOLONG
         }
-        let idx = if let Some(i) = self.find(path) {
-            i
-        } else {
-            let mut free = None;
-            for (i, f) in self.files.iter().enumerate() {
-                if !f.used {
-                    free = Some(i);
-                    break;
-                }
-            }
-            match free {
-                Some(i) => i,
-                None => return Err(-28), // ENOSPC
-            }
-        };
+        let idx = self
+            .find(path)
+            .or_else(|| {
+                self.files
+                    .iter()
+                    .position(|f| !f.linked && f.open_count == 0)
+            })
+            .ok_or(-28)?; // ENOSPC
         let f = &mut self.files[idx];
-        f.used = true;
+        f.linked = true;
         f.path_len = pb.len();
         f.path[..pb.len()].copy_from_slice(pb);
         let n = content.len().min(MAX_FILE_SIZE);
@@ -95,8 +91,7 @@ impl TmpFs {
     fn unlink(&mut self, path: &str) -> Result<(), i32> {
         match self.find(path) {
             Some(i) => {
-                self.files[i].used = false;
-                self.files[i].data_len = 0;
+                self.files[i].linked = false;
                 Ok(())
             }
             None => Err(-2), // ENOENT
@@ -141,19 +136,24 @@ impl PosixSandbox {
     }
 
     fn open(&mut self, path: &str, create: bool) -> Result<usize, i32> {
+        let fd = self.free_fd()?;
         let inode = match self.fs.find(path) {
             Some(i) => i,
             None if create => self.fs.create_or_truncate(path, b"")?,
             None => return Err(-2), // ENOENT
         };
-        self.alloc_fd(FdKind::TmpFsFile { inode, offset: 0 })
+        self.fs.files[inode].open_count += 1;
+        self.fds[fd] = FdKind::TmpFsFile { inode, offset: 0 };
+        Ok(fd)
     }
 
     fn socket(&mut self, proto: u8, port: u16) -> Result<usize, i32> {
-        self.alloc_fd(FdKind::ZeroCopySocket {
+        let fd = self.free_fd()?;
+        self.fds[fd] = FdKind::ZeroCopySocket {
             _proto: proto,
             _bound_port: port,
-        })
+        };
+        Ok(fd)
     }
 
     fn read(&mut self, fd: usize, out: &mut [u8]) -> Result<usize, i32> {
@@ -178,6 +178,12 @@ impl PosixSandbox {
                 let f = &mut self.fs.files[*inode];
                 let avail = MAX_FILE_SIZE.saturating_sub(*offset);
                 let n = data.len().min(avail);
+                if n == 0 {
+                    return Ok(0);
+                }
+                if *offset > f.data_len {
+                    f.data[f.data_len..*offset].fill(0);
+                }
                 f.data[*offset..*offset + n].copy_from_slice(&data[..n]);
                 *offset += n;
                 if *offset > f.data_len {
@@ -190,14 +196,18 @@ impl PosixSandbox {
     }
 
     fn close(&mut self, fd: usize) -> Result<(), i32> {
-        if fd < self.fds.len() {
-            self.fds[fd] = FdKind::Empty;
-            Ok(())
-        } else {
-            Err(-9)
+        let entry = self.fds.get_mut(fd).ok_or(-9)?;
+        match core::mem::replace(entry, FdKind::Empty) {
+            FdKind::Empty => Err(-9),
+            FdKind::TmpFsFile { inode, .. } => {
+                self.fs.files[inode].open_count -= 1;
+                Ok(())
+            }
+            FdKind::ZeroCopySocket { .. } => Ok(()),
         }
     }
 
+    #[cfg(not(test))]
     fn recv_zero_copy<'a>(
         &self,
         pool: &'a PacketPool,
@@ -209,14 +219,12 @@ impl PosixSandbox {
         &slot.data[start..end]
     }
 
-    fn alloc_fd(&mut self, kind: FdKind) -> Result<usize, i32> {
-        for (i, slot) in self.fds.iter_mut().enumerate().skip(3) {
-            if matches!(slot, FdKind::Empty) {
-                *slot = kind;
-                return Ok(i);
-            }
-        }
-        Err(-24) // EMFILE
+    fn free_fd(&self) -> Result<usize, i32> {
+        self.fds[3..]
+            .iter()
+            .position(|fd| matches!(fd, FdKind::Empty))
+            .map(|i| i + 3)
+            .ok_or(-24) // EMFILE
     }
 
     /// Ring 3 POSIX shell (`ferrule-sh`) running commands over tmpfs & zero-copy sockets.
@@ -233,7 +241,7 @@ impl PosixSandbox {
             }
             "ls" => {
                 for f in &self.fs.files {
-                    if f.used {
+                    if f.linked {
                         uprintln!("  {:20} {} bytes", f.path_str(), f.data_len);
                     }
                 }
@@ -254,14 +262,17 @@ impl PosixSandbox {
             }
             "write" => {
                 if let Some(path) = parts.next() {
-                    let rest = line
-                        .find(path)
-                        .map(|i| line[i + path.len()..].trim_start())
-                        .unwrap_or("");
-                    if let Ok(fd) = self.open(path, true) {
-                        let _ = self.write(fd, rest.as_bytes());
-                        let _ = self.close(fd);
-                        uprintln!("  wrote {} bytes to {}", rest.len(), path);
+                    let args = line.trim_start()[cmd.len()..].trim_start();
+                    let rest = args[path.len()..].trim_start();
+                    match self.open(path, true) {
+                        Ok(fd) => {
+                            match self.write(fd, rest.as_bytes()) {
+                                Ok(n) => uprintln!("  wrote {} bytes to {}", n, path),
+                                Err(err) => uprintln!("  write: {}: error {}", path, err),
+                            }
+                            let _ = self.close(fd);
+                        }
+                        Err(err) => uprintln!("  write: {}: error {}", path, err),
                     }
                 }
             }
@@ -287,8 +298,10 @@ impl PosixSandbox {
     }
 }
 
+#[cfg(not(test))]
 static mut SANDBOX: PosixSandbox = PosixSandbox::new();
 
+#[cfg(not(test))]
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start() -> ! {
@@ -415,8 +428,65 @@ pub extern "C" fn _start() -> ! {
     sys_exit(0);
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     uprintln!("[PSX R3 PANIC] {}", info);
     sys_exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlink_preserves_open_inode_through_name_reuse_and_last_close() {
+        let mut os = PosixSandbox::new();
+        let writer = os.open("note", true).unwrap();
+        let reader = os.open("note", false).unwrap();
+        os.write(writer, b"old").unwrap();
+        os.fs.unlink("note").unwrap();
+        assert_eq!(os.open("note", false), Err(-2));
+        let new = os.open("note", true).unwrap();
+        os.write(new, b"new").unwrap();
+        os.close(writer).unwrap();
+        let mut data = [0; 3];
+        assert_eq!(os.read(reader, &mut data), Ok(3));
+        assert_eq!(&data, b"old");
+        os.close(reader).unwrap();
+        assert_eq!(os.close(reader), Err(-9));
+        assert_eq!(os.fs.create_or_truncate("other", b""), Ok(0));
+    }
+
+    #[test]
+    fn failed_create_at_fd_limit_preserves_directory() {
+        let mut os = PosixSandbox::new();
+        while os.socket(17, 53).is_ok() {}
+        assert_eq!(os.open("note", true), Err(-24));
+        assert_eq!(os.fs.find("note"), None);
+    }
+
+    #[test]
+    fn shell_write_uses_the_path_argument_boundary() {
+        let mut os = PosixSandbox::new();
+        os.init_fs();
+        os.run_shell_cmd("  write   write   hello  world");
+        let fd = os.open("write", false).unwrap();
+        let mut data = [0; 32];
+        let len = os.read(fd, &mut data).unwrap();
+        assert_eq!(&data[..len], b"hello  world");
+    }
+
+    #[test]
+    fn write_after_truncate_zeroes_the_gap_at_the_old_offset() {
+        let mut os = PosixSandbox::new();
+        let fd = os.open("note", true).unwrap();
+        os.write(fd, b"old").unwrap();
+        os.fs.create_or_truncate("note", b"a").unwrap();
+        os.write(fd, b"b").unwrap();
+        let reader = os.open("note", false).unwrap();
+        let mut data = [0; 4];
+        assert_eq!(os.read(reader, &mut data), Ok(4));
+        assert_eq!(&data, b"a\0\0b");
+    }
 }

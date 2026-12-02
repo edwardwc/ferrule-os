@@ -6,8 +6,8 @@ cd "$ROOT"
 
 HOST_TARGET="$(rustc -vV | awk '/^host:/ {print $2}')"
 
-echo "==> Running host verification & invariant tests for kernel_model + shared ($HOST_TARGET)..."
-cargo test -p kernel_model -p shared --target "$HOST_TARGET"
+echo "==> Running host verification & invariant tests for kernel_model + shared + posix_sandbox ($HOST_TARGET)..."
+cargo test -p kernel_model -p shared -p posix_sandbox --target "$HOST_TARGET"
 
 if command -v cargo-kani >/dev/null 2>&1; then
     echo "==> Running Kani bounded model checking proofs for kernel_model..."

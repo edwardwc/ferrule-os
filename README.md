@@ -101,7 +101,7 @@ On x86-64, hardware paging only distinguishes User (Ring 3) from Supervisor (Rin
 
 `run.sh` runs three stages:
 
-1. **Host verification**: `cargo test -p kernel_model --target x86_64-unknown-linux-gnu` (5 tests covering capability attenuation, cross-process isolation, `W^X`, DMA domain boundaries, and 50,000 randomized capability operations).
+1. **Host verification** runs the kernel model, shared networking and POSIX sandbox tests on the host Rust target. If installed, Kani also runs the model proofs.
 2. **Cross-compilation**: Builds all 4 static Ring 3 ELFs (`nic_driver`, `conntrack`, `posix_sandbox`, `fault_probe`) and embeds them into the Ring 0 kernel image (`target/ferrule-kernel.elf`).
 3. **QEMU execution**: Boots `qemu-system-x86_64 -machine q35,kernel-irqchip=split -cpu max -device intel-iommu,aw-bits=39 -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on` and verifies clean VM exit (`guest exit_code=0x10`).
 
