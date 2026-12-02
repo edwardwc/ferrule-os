@@ -255,52 +255,61 @@ impl RuleSet {
         dst_port: u16,
         state: FlowState,
     ) -> Verdict {
-        let mut i = 0;
-        while i < self.len {
-            if self.rules[i].matches(src_ip, dst_ip, proto, dst_port, state) {
-                return self.rules[i].action;
+        for rule in self.rules.iter().take(self.len) {
+            if rule.matches(src_ip, dst_ip, proto, dst_port, state) {
+                return rule.action;
             }
-            i += 1;
         }
         Verdict::Drop // default-deny
     }
 }
 
-/// Lock-free atomic snapshot hot-swap firewall:
-/// - Readers do a single `Acquire` load of `active_idx` (zero locks, never see torn rules).
-/// - Control plane writes the inactive slot and publishes with a single `Release` store.
+/// Two reusable snapshots. A publisher may reuse a slot after its readers finish.
+/// Publication tickets order concurrent writers; readers never wait for a writer to finish.
 pub struct AtomicFirewall {
-    active_idx: AtomicUsize,
     generation: AtomicU64,
+    next_ticket: AtomicU64,
+    readers: [AtomicUsize; 2],
     slots: [UnsafeCell<RuleSet>; 2],
 }
 
+// Only the serving publisher writes, and only to an inactive, unpinned slot.
 unsafe impl Sync for AtomicFirewall {}
+
+struct FirewallSnapshot<'a> {
+    rules: &'a RuleSet,
+    readers: &'a AtomicUsize,
+}
+
+impl Drop for FirewallSnapshot<'_> {
+    fn drop(&mut self) {
+        self.readers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 impl AtomicFirewall {
     pub const fn new(initial: RuleSet) -> Self {
         Self {
-            active_idx: AtomicUsize::new(0),
             generation: AtomicU64::new(initial.generation),
-            slots: [
-                UnsafeCell::new(initial),
-                UnsafeCell::new(RuleSet::empty(0)),
-            ],
+            next_ticket: AtomicU64::new(initial.generation),
+            readers: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            slots: [UnsafeCell::new(initial), UnsafeCell::new(initial)],
         }
     }
 
-    /// Atomically publish a new compiled `RuleSet` snapshot (single Release store).
     pub fn publish(&self, mut next: RuleSet) -> u64 {
-        let cur = self.active_idx.load(Ordering::Relaxed);
-        let inactive = cur ^ 1;
-        let gen = self.generation.load(Ordering::Relaxed) + 1;
-        next.generation = gen;
-        unsafe {
-            *self.slots[inactive].get() = next;
+        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        while self.generation.load(Ordering::SeqCst) != ticket {
+            core::hint::spin_loop();
         }
-        self.generation.store(gen, Ordering::Relaxed);
-        self.active_idx.store(inactive, Ordering::Release);
-        gen
+        next.generation = ticket.wrapping_add(1);
+        let idx = next.generation as usize & 1;
+        while self.readers[idx].load(Ordering::SeqCst) != 0 {
+            core::hint::spin_loop();
+        }
+        unsafe { *self.slots[idx].get() = next };
+        self.generation.store(next.generation, Ordering::SeqCst);
+        next.generation
     }
 
     #[inline]
@@ -312,14 +321,33 @@ impl AtomicFirewall {
         dst_port: u16,
         state: FlowState,
     ) -> (Verdict, u64) {
-        let idx = self.active_idx.load(Ordering::Acquire);
-        let rs = unsafe { &*self.slots[idx].get() };
-        (rs.evaluate(src_ip, dst_ip, proto, dst_port, state), rs.generation)
+        let snapshot = self.snapshot();
+        let rules = snapshot.rules;
+        (
+            rules.evaluate(src_ip, dst_ip, proto, dst_port, state),
+            rules.generation,
+        )
+    }
+
+    fn snapshot(&self) -> FirewallSnapshot<'_> {
+        loop {
+            let generation = self.generation();
+            let idx = generation as usize & 1;
+            self.readers[idx].fetch_add(1, Ordering::SeqCst);
+            // The pin and recheck must be ordered against both publication and the
+            // next writer's reader-count check before taking a Rust reference.
+            if self.generation() == generation {
+                return FirewallSnapshot {
+                    rules: unsafe { &*self.slots[idx].get() },
+                    readers: &self.readers[idx],
+                };
+            }
+            self.readers[idx].fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     pub fn generation(&self) -> u64 {
-        let idx = self.active_idx.load(Ordering::Acquire);
-        unsafe { (*self.slots[idx].get()).generation }
+        self.generation.load(Ordering::SeqCst)
     }
 }
 
@@ -390,6 +418,49 @@ mod tests {
         shard.lookup_or_insert(0, key(300), 0, 6, 2, now);
         assert_eq!(shard.active_flows, 2);
         assert_eq!(shard.lookup_or_insert(0, key(0), 0, 6, 2, now).0, first);
+    }
+
+    #[test]
+    fn reader_can_finish_on_old_generation_while_next_generation_is_live() {
+        extern crate std;
+        use std::thread;
+
+        let fw = AtomicFirewall::new(RuleSet::empty(0));
+        let held = fw.snapshot();
+        assert_eq!(fw.publish(RuleSet::empty(0)), 1);
+        thread::scope(|scope| {
+            let reuse = scope.spawn(|| fw.publish(RuleSet::empty(0)));
+            while fw.next_ticket.load(Ordering::Relaxed) != 2 {
+                thread::yield_now();
+            }
+            assert_eq!(fw.generation(), 1);
+            assert_eq!(held.rules.generation, 0);
+            drop(held);
+            assert_eq!(reuse.join().unwrap(), 2);
+        });
+    }
+
+    #[test]
+    fn concurrent_publishers_issue_distinct_generations() {
+        extern crate std;
+        use std::sync::Barrier;
+        use std::thread;
+
+        let fw = AtomicFirewall::new(RuleSet::empty(0));
+        let start = Barrier::new(3);
+        thread::scope(|scope| {
+            let publish = || {
+                start.wait();
+                fw.publish(RuleSet::empty(0))
+            };
+            let first = scope.spawn(publish);
+            let second = scope.spawn(publish);
+            start.wait();
+            let mut generations = [first.join().unwrap(), second.join().unwrap()];
+            generations.sort_unstable();
+            assert_eq!(generations, [1, 2]);
+        });
+        assert_eq!(fw.generation(), 2);
     }
 
     #[test]
