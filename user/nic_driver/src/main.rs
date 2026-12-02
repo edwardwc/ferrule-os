@@ -20,6 +20,8 @@ use shared::{
 
 const VQ_VADDR: u64 = 0x0000_0000_4100_0000;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
+const RX_BUFFERS: u16 = 8;
+const RX_BUFFER_BYTES: u32 = 1536;
 
 /// VirtIO 1.0 PCI Common Configuration register block (Section 4.1.4.3).
 #[repr(C)]
@@ -100,6 +102,9 @@ impl VirtioNet {
             write_volatile(&mut (*common).driver_feature_select, 1);
             // Bit 0 = VIRTIO_F_VERSION_1 (bit 32), Bit 1 = VIRTIO_F_ACCESS_PLATFORM (bit 33)
             let want_f1 = f1 & ((1 << 0) | (1 << 1));
+            if want_f1 != 0b11 {
+                return None;
+            }
             write_volatile(&mut (*common).driver_feature, want_f1);
 
             // FEATURES_OK (8)
@@ -125,7 +130,11 @@ impl VirtioNet {
 
             // Queue 0: RX
             write_volatile(&mut (*common).queue_select, 0);
-            let rx_qsize = read_volatile(&(*common).queue_size);
+            let rx_qsize = read_volatile(&(*common).queue_size).min(256);
+            if !rx_qsize.is_power_of_two() || rx_qsize < RX_BUFFERS {
+                return None;
+            }
+            write_volatile(&mut (*common).queue_size, rx_qsize);
             let rx_avail_off = (rx_qsize as usize) * 16;
             let rx_used_off = align_up(rx_avail_off + 6 + 2 * (rx_qsize as usize), 4096);
             write_volatile(&mut (*common).queue_desc, rx_phys);
@@ -136,7 +145,11 @@ impl VirtioNet {
 
             // Queue 1: TX
             write_volatile(&mut (*common).queue_select, 1);
-            let tx_qsize = read_volatile(&(*common).queue_size);
+            let tx_qsize = read_volatile(&(*common).queue_size).min(256);
+            if !tx_qsize.is_power_of_two() || tx_qsize < 2 {
+                return None;
+            }
+            write_volatile(&mut (*common).queue_size, tx_qsize);
             let tx_avail_off = (tx_qsize as usize) * 16;
             let tx_used_off = align_up(tx_avail_off + 6 + 2 * (tx_qsize as usize), 4096);
             write_volatile(&mut (*common).queue_desc, tx_phys);
@@ -154,13 +167,13 @@ impl VirtioNet {
             let rx_avail_idx = (rx_base + rx_avail_off as u64 + 2) as *mut u16;
             let rx_avail_ring = (rx_base + rx_avail_off as u64 + 4) as *mut u16;
 
-            for i in 0..8u16 {
+            for i in 0..RX_BUFFERS {
                 let d = rx_descs.add(i as usize);
                 write_volatile(
                     d,
                     VirtqDesc {
                         addr: pool.slot_phys(i as usize),
-                        len: 1536,
+                        len: RX_BUFFER_BYTES,
                         flags: VIRTQ_DESC_F_WRITE,
                         next: 0,
                     },
@@ -168,7 +181,7 @@ impl VirtioNet {
                 write_volatile(rx_avail_ring.add(i as usize), i);
             }
             fence(Ordering::SeqCst);
-            write_volatile(rx_avail_idx, 8);
+            write_volatile(rx_avail_idx, RX_BUFFERS);
             fence(Ordering::SeqCst);
 
             // DRIVER_OK (4)
