@@ -15,10 +15,10 @@ mod syscall;
 
 use core::panic::PanicInfo;
 
-static NIC_DRIVER_ELF: &[u8] = include_bytes!("../../target/user/nic_driver.elf");
-static CONNTRACK_ELF: &[u8] = include_bytes!("../../target/user/conntrack.elf");
-static POSIX_SANDBOX_ELF: &[u8] = include_bytes!("../../target/user/posix_sandbox.elf");
-static FAULT_PROBE_ELF: &[u8] = include_bytes!("../../target/user/fault_probe.elf");
+static NIC_DRIVER_ELF: &[u8] = include_bytes!("../../target/x86_64-unknown-none/release/nic_driver");
+static CONNTRACK_ELF: &[u8] = include_bytes!("../../target/x86_64-unknown-none/release/conntrack");
+static POSIX_SANDBOX_ELF: &[u8] = include_bytes!("../../target/x86_64-unknown-none/release/posix_sandbox");
+static FAULT_PROBE_ELF: &[u8] = include_bytes!("../../target/x86_64-unknown-none/release/fault_probe");
 
 #[no_mangle]
 pub extern "C" fn kmain() -> ! {

@@ -35,21 +35,16 @@ if [ -z "$OBJCOPY" ]; then
     fi
 fi
 
-mkdir -p target/user
+GUEST_BUILD=(--release --target x86_64-unknown-none --target-dir "$ROOT/target")
 
 USER_RUSTFLAGS="-C relocation-model=static -C link-arg=-T$ROOT/user/linker.ld"
 KERNEL_RUSTFLAGS="-C relocation-model=static -C link-arg=-T$ROOT/kernel/linker.ld"
 
 echo "==> Building Ring 3 services (nic_driver, conntrack, posix_sandbox, fault_probe)..."
-RUSTFLAGS="$USER_RUSTFLAGS" cargo build --release -p nic_driver -p conntrack -p posix_sandbox -p fault_probe
-
-cp target/x86_64-unknown-none/release/nic_driver target/user/nic_driver.elf
-cp target/x86_64-unknown-none/release/conntrack target/user/conntrack.elf
-cp target/x86_64-unknown-none/release/posix_sandbox target/user/posix_sandbox.elf
-cp target/x86_64-unknown-none/release/fault_probe target/user/fault_probe.elf
+RUSTFLAGS="$USER_RUSTFLAGS" cargo build "${GUEST_BUILD[@]}" -p nic_driver -p conntrack -p posix_sandbox -p fault_probe
 
 echo "==> Building hardened Ring 0 microkernel..."
-RUSTFLAGS="$KERNEL_RUSTFLAGS" cargo build --release -p kernel
+RUSTFLAGS="$KERNEL_RUSTFLAGS" cargo build "${GUEST_BUILD[@]}" -p kernel
 
 "$OBJCOPY" -O elf32-i386 target/x86_64-unknown-none/release/kernel target/ferrule-kernel.elf
 
