@@ -225,7 +225,7 @@ extern "C" fn ap_rust_entry() -> ! {
     apic::init_ap();
 
     kprintln!(
-        "[RING0 SMP] AP core {} online (apic_id={}, NX/SMEP/SMAP/KPTI active)",
+        "[RING0 SMP] AP core {} online (apic_id={}, KPTI active)",
         cpu_id,
         apic::lapic_id()
     );
@@ -263,7 +263,7 @@ pub fn start_aps() {
         *gdt_base.add(3) = 0x00AF_9A00_0000_FFFF; // 0x18: 64-bit code
 
         *((SIPI_ADDR + 0x118) as *mut u16) = 31; // 4 * 8 - 1
-        *((SIPI_ADDR + 0x11A) as *mut u32) = (SIPI_ADDR + 0x120) as u32;
+        ptr::write_unaligned((SIPI_ADDR + 0x11A) as *mut u32, (SIPI_ADDR + 0x120) as u32);
     }
 
     // Send INIT + SIPI to APIC ID 1

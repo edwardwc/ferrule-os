@@ -1,4 +1,8 @@
-use core::arch::{asm, global_asm};
+use core::arch::{
+    asm, global_asm,
+    x86_64::{__cpuid, __cpuid_count},
+};
+use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_model::{
     ObjKind, RIGHT_DMA, RIGHT_GRANT, RIGHT_READ, RIGHT_WRITE, USER_VA_MAX, USER_VA_MIN,
 };
@@ -19,14 +23,17 @@ const MSR_STAR: u32 = 0xC000_0081;
 const MSR_LSTAR: u32 = 0xC000_0082;
 const MSR_FMASK: u32 = 0xC000_0084;
 
-static mut PCID_ACTIVE: bool = false;
+const CR4_PCID: u64 = 1 << 17;
+const CR4_SMEP: u64 = 1 << 20;
+const CR4_SMAP: u64 = 1 << 21;
+static HARDENING_FLAGS: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_user_cr3(cr3_val: u64) {
     smp::set_user_cr3(cr3_val);
 }
 
 pub fn pcid_enabled() -> bool {
-    unsafe { PCID_ACTIVE }
+    HARDENING_FLAGS.load(Ordering::Relaxed) & CR4_PCID != 0
 }
 
 extern "C" {
@@ -132,47 +139,23 @@ fn rdtsc() -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
+unsafe fn enable_cr4(flags: u64) {
+    let cr4: u64;
+    asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+    asm!("mov cr4, {}", in(reg) cr4 | flags, options(nomem, nostack));
+}
+
 /// Enable hardware SMEP, SMAP, and PCID (CR4.PCIDE) when supported by the CPU.
 pub fn init_cpu_hardening() {
-    let ecx1: u32;
-    let ebx7: u32;
-    unsafe {
-        asm!(
-            "push rbx",
-            "mov eax, 1",
-            "cpuid",
-            "mov {0:e}, ecx",
-            "mov eax, 7",
-            "xor ecx, ecx",
-            "cpuid",
-            "mov {1:e}, ebx",
-            "pop rbx",
-            out(reg) ecx1,
-            out(reg) ebx7,
-            out("eax") _,
-            out("ecx") _,
-            out("edx") _,
-        );
-    }
-    let has_pcid = (ecx1 & (1 << 17)) != 0;
-    let has_smep = (ebx7 & (1 << 7)) != 0;
-    let has_smap = (ebx7 & (1 << 20)) != 0;
-
-    let mut cr4: u64;
-    unsafe {
-        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
-        if has_pcid {
-            cr4 |= 1 << 17; // CR4.PCIDE
-            PCID_ACTIVE = true;
-        }
-        if has_smep {
-            cr4 |= 1 << 20;
-        }
-        if has_smap {
-            cr4 |= 1 << 21;
-        }
-        asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
-    }
+    let has_pcid = __cpuid(1).ecx & (1 << 17) != 0;
+    let features = __cpuid_count(7, 0).ebx;
+    let has_smep = features & (1 << 7) != 0;
+    let has_smap = features & (1 << 20) != 0;
+    let flags = (u64::from(has_pcid) * CR4_PCID)
+        | (u64::from(has_smep) * CR4_SMEP)
+        | (u64::from(has_smap) * CR4_SMAP);
+    HARDENING_FLAGS.store(flags, Ordering::Release);
+    unsafe { enable_cr4(flags) };
 
     kprintln!(
         "[RING0] hardware hardening: NX=on W^X=on SMEP={} SMAP={} PCID={} KPTI=on ({} trampoline pages)",
@@ -210,8 +193,8 @@ unsafe fn init_syscall_msrs() {
     wrmsr(MSR_STAR, star);
     wrmsr(MSR_LSTAR, syscall_entry as *const () as u64);
 
-    // Mask IF (0x200) and AC (0x40000) on SYSCALL entry for SMAP enforcement
-    wrmsr(MSR_FMASK, 0x40200);
+    // Start kernel code with TF, IF, DF and AC clear. IRET restores the user flags.
+    wrmsr(MSR_FMASK, 0x40700);
 }
 
 pub fn init() {
@@ -225,13 +208,7 @@ pub fn init() {
 pub fn init_ap() {
     unsafe {
         init_syscall_msrs();
-        let mut cr4: u64;
-        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
-        if PCID_ACTIVE {
-            cr4 |= 1 << 17;
-        }
-        cr4 |= (1 << 20) | (1 << 21); // SMEP | SMAP (matching BSP)
-        asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+        enable_cr4(HARDENING_FLAGS.load(Ordering::Acquire));
     }
 }
 
