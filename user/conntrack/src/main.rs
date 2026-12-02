@@ -153,14 +153,10 @@ fn classify(
     let hash = key.symmetric_hash();
     let shard_id = (hash as usize & (NUM_SHARDS - 1)) as u8;
     let now = sys_get_ticks();
-    let (flow_id, mut state, pkts) = shards[shard_id as usize]
-        .lookup_or_insert(shard_id, key, hash, proto, tcp_flags, now);
-
-    if proto == 17 && pkts >= 2 {
-        state = FlowState::Established;
-    }
-
-    let (verdict, fw_gen) = firewall.evaluate(src_ip, dst_ip, proto, dst_port, state);
+    let ((flow_id, state, pkts), (verdict, fw_gen)) =
+        shards[shard_id as usize].track(shard_id, key, hash, proto, tcp_flags, now, |state| {
+            firewall.evaluate(src_ip, dst_ip, proto, dst_port, state)
+        });
 
     let proto_str = match proto {
         6 => "TCP",
@@ -293,7 +289,7 @@ pub extern "C" fn _start() -> ! {
     );
     assert!(gen_after == 2 && v_before == Verdict::Drop && v_after == Verdict::Allow);
 
-    // Live Ring 3 O(1) conntrack + atomic firewall benchmark (50,000 packets)
+    // Live Ring 3 conntrack + atomic firewall benchmark (50,000 packets)
     const BENCH_PKTS: u64 = 50_000;
     let t0 = sys_get_ticks();
     let mut bench_allowed = 0u64;
@@ -302,15 +298,16 @@ pub extern "C" fn _start() -> ! {
         let key = FlowKey::canonical(0x0A00_020F, 0x0A00_0202, sport, 443, 6);
         let hash = key.symmetric_hash();
         let sid = (hash as usize) & (NUM_SHARDS - 1);
-        let (_, st, _) = shards[sid].lookup_or_insert(sid as u8, key, hash, 6, 0x10, t0);
-        let (v, _) = firewall.evaluate(0x0A00_020F, 0x0A00_0202, 6, 443, st);
-        if v == Verdict::Allow {
+        let (_, (verdict, _)) = shards[sid].track(sid as u8, key, hash, 6, 0x10, t0, |state| {
+            firewall.evaluate(0x0A00_020F, 0x0A00_0202, 6, 443, state)
+        });
+        if verdict == Verdict::Allow {
             bench_allowed += 1;
         }
     }
     let dt = sys_get_ticks().saturating_sub(t0);
     uprintln!(
-        "[CT  R3] live benchmark: {} pkts in {} cycles (~{} cycles/pkt, allowed={}, 0 locks, 0 copies)",
+        "[CT  R3] live benchmark: {} pkts in {} TSC ticks (~{} ticks/pkt, allowed={}, 0 locks, 0 copies)",
         BENCH_PKTS,
         dt,
         dt / BENCH_PKTS,
