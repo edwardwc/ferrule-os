@@ -6,6 +6,8 @@
 //! Used directly by the Ring 0 microkernel (`kernel/`) AND verified on the host
 //! via exhaustive tests, randomized invariant fuzzing, and Kani proof harnesses.
 
+pub mod paging;
+
 pub const RIGHT_READ: u32 = 1 << 0;
 pub const RIGHT_WRITE: u32 = 1 << 1;
 pub const RIGHT_EXEC: u32 = 1 << 2;
@@ -241,6 +243,40 @@ impl<const WORDS: usize> FrameBitmapAllocator<WORDS> {
     }
 }
 
+/// One reference per granted capability and one mapping reference per live process.
+#[derive(Copy, Clone, Default)]
+pub struct RegionRefs {
+    caps: usize,
+    mapped: u8,
+}
+
+impl RegionRefs {
+    pub const EMPTY: Self = Self { caps: 0, mapped: 0 };
+
+    pub fn grant(&mut self) {
+        self.caps += 1;
+    }
+
+    pub fn revoke(&mut self) {
+        self.caps = self
+            .caps
+            .checked_sub(1)
+            .expect("missing capability reference");
+    }
+
+    pub fn map(&mut self, proc: usize) {
+        self.mapped |= 1 << proc;
+    }
+
+    pub fn exit(&mut self, proc: usize) {
+        self.mapped &= !(1 << proc);
+    }
+
+    pub fn unused(&self) -> bool {
+        self.caps == 0 && self.mapped == 0
+    }
+}
+
 /// Per-process physical frame quota tracker so no Ring 3 process can OOM Ring 0 or peers.
 pub struct MemoryQuota<const MAX_PROCS: usize> {
     used: [usize; MAX_PROCS],
@@ -466,18 +502,14 @@ impl<const MAX_PROCS: usize, const SLOTS: usize> CNodeTable<MAX_PROCS, SLOTS> {
     /// Find the first slot in `proc_idx` matching `kind` (allows a receiver to discover
     /// a newly granted capability without knowing any global object ID).
     pub fn find_first(&self, proc_idx: usize, kind: ObjKind) -> Option<usize> {
-        if proc_idx >= MAX_PROCS {
-            return None;
-        }
-        let table = &self.nodes[proc_idx];
-        let mut i = 0;
-        while i < SLOTS {
-            if table[i].kind == kind {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
+        self.find_with_rights(proc_idx, kind, 0)
+    }
+
+    pub fn find_with_rights(&self, proc_idx: usize, kind: ObjKind, rights: u32) -> Option<usize> {
+        self.nodes
+            .get(proc_idx)?
+            .iter()
+            .position(|entry| entry.kind == kind && entry.rights & rights == rights)
     }
 
     /// Clear all capabilities of a terminated process.
@@ -495,6 +527,36 @@ impl<const MAX_PROCS: usize, const SLOTS: usize> CNodeTable<MAX_PROCS, SLOTS> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn granted_region_outlives_creator_and_remains_mapped_after_last_revoke() {
+        let mut refs = RegionRefs::EMPTY;
+        refs.grant();
+        refs.map(0);
+        refs.grant(); // Receiver has the capability but has not mapped it.
+        refs.revoke();
+        refs.exit(0);
+        assert!(!refs.unused());
+        refs.map(1);
+        refs.map(1); // Address-space teardown drops all aliases together.
+        refs.revoke();
+        assert!(!refs.unused());
+        refs.exit(1);
+        assert!(refs.unused());
+    }
+
+    #[test]
+    fn right_lookup_skips_attenuated_and_revoked_slots() {
+        let mut c = CNodeTable::<1, 4>::new();
+        c.mint(0, ObjKind::IoPort, 0, 0).unwrap();
+        let io = c.mint(0, ObjKind::IoPort, 0, RIGHT_IO_PORT).unwrap();
+        assert_eq!(
+            c.find_with_rights(0, ObjKind::IoPort, RIGHT_IO_PORT),
+            Some(io)
+        );
+        c.revoke(0, io).unwrap();
+        assert_eq!(c.find_with_rights(0, ObjKind::IoPort, RIGHT_IO_PORT), None);
+    }
 
     #[test]
     fn exhaustive_monotonic_attenuation() {

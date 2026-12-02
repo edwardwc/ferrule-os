@@ -218,7 +218,7 @@ unsafe fn flush_iotlb(ecap: u64) {
 
 /// Map a capability-owned contiguous physical range into the NIC's VT-d DMA domain.
 /// Enforces `kernel_model::validate_dma_mapping` so Ring 0 RAM can NEVER be DMA-mapped.
-pub fn map_nic_dma_range(phys_base: u64, num_pages: usize) -> Result<(), i64> {
+pub unsafe fn map_nic_dma_range(phys_base: u64, num_pages: usize) -> Result<(), i64> {
     let base = validate_dma_mapping(phys_base, num_pages).map_err(|_| -13i64)?;
     unsafe {
         if !IOMMU_ENABLED {
@@ -290,7 +290,7 @@ unsafe fn ensure_sl_table(entry: *mut u64) -> *mut u64 {
     if (val & SL_RW) != 0 {
         (val & 0x000F_FFFF_FFFF_F000) as *mut u64
     } else {
-        let frame = mm::alloc_frame();
+        let frame = mm::alloc_dma_table_frame();
         VTD_TABLE_FRAMES += 1;
         *entry = frame | SL_RW;
         frame as *mut u64

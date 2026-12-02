@@ -85,14 +85,14 @@ pub fn load_elf(pml4_phys: u64, elf_bytes: &[u8]) -> u64 {
             let frame = match mm::lookup_user_page(pml4_phys, va) {
                 Some(existing) => {
                     if writable {
-                        mm::map_user_page(pml4_phys, va, existing, true, false)
+                        mm::map_private_user_page(pml4_phys, va, existing, true, false)
                             .expect("W^X violation in ELF");
                     }
                     existing
                 }
                 None => {
                     let f = mm::alloc_frame();
-                    mm::map_user_page(pml4_phys, va, f, writable, executable)
+                    mm::map_private_user_page(pml4_phys, va, f, writable, executable)
                         .expect("W^X or boundary violation in ELF");
                     f
                 }

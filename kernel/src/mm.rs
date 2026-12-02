@@ -1,15 +1,18 @@
 use core::ptr;
-use kernel_model::{validate_user_mapping, FrameBitmapAllocator, MemoryQuota};
+use kernel_model::paging::{
+    mapping_table_frames, PHYS_MASK, PTE_HUGE, PTE_NX, PTE_PRESENT, PTE_USER, PTE_WRITABLE,
+    TABLE_SHIFTS,
+};
+use kernel_model::{
+    validate_user_mapping, FrameBitmapAllocator, MemoryQuota, RegionRefs, USER_VA_MAX, USER_VA_MIN,
+};
 use shared::PAGE_SIZE;
 
 use crate::iommu;
 use crate::smp::SpinLock;
 
-pub const PTE_PRESENT: u64 = 1 << 0;
-pub const PTE_WRITABLE: u64 = 1 << 1;
-pub const PTE_USER: u64 = 1 << 2;
-pub const PTE_HUGE: u64 = 1 << 7;
-pub const PTE_NX: u64 = 1 << 63;
+// Software-available bit in a leaf PTE. The address space owns this frame.
+const PTE_PRIVATE: u64 = 1 << 9;
 
 const PHYS_ALLOC_START: u64 = 0x0080_0000; // 8 MiB
 const BITMAP_WORDS: usize = 476; // 476 * 64 = 30,464 frames (~119 MiB up to 127 MiB)
@@ -40,11 +43,11 @@ unsafe fn alloc_contiguous_unlocked(num_pages: usize) -> u64 {
 }
 
 unsafe fn free_contiguous_unlocked(phys_base: u64, num_pages: usize) {
-    ptr::write_bytes(phys_base as *mut u8, 0, num_pages * PAGE_SIZE);
     let alloc = &mut *(&raw mut FRAME_ALLOC);
     alloc
         .free_contiguous(phys_base, num_pages)
         .expect("double-free or invalid frame address");
+    ptr::write_bytes(phys_base as *mut u8, 0, num_pages * PAGE_SIZE);
     RECLAIMED_FRAMES += num_pages;
 }
 
@@ -88,16 +91,7 @@ extern "C" {
 
 /// Map a 4 KiB Supervisor-only (U/S = 0) page into a user PML4 for KPTI trampolines.
 unsafe fn map_kpti_supervisor_page(pml4_phys: u64, addr: u64, writable: bool, executable: bool) {
-    let pml4_idx = ((addr >> 39) & 0x1FF) as usize;
-    let pdpt_idx = ((addr >> 30) & 0x1FF) as usize;
-    let pd_idx = ((addr >> 21) & 0x1FF) as usize;
-    let pt_idx = ((addr >> 12) & 0x1FF) as usize;
-
-    let pml4 = (pml4_phys & 0x000F_FFFF_FFFF_F000) as *mut u64;
-    let pdpt = ensure_table(pml4.add(pml4_idx));
-    let pd = ensure_table(pdpt.add(pdpt_idx));
-    let pt = ensure_table(pd.add(pd_idx));
-
+    let _g = MM_LOCK.lock();
     let mut flags = PTE_PRESENT; // U/S = 0 (Supervisor-only!)
     if writable {
         flags |= PTE_WRITABLE;
@@ -105,7 +99,7 @@ unsafe fn map_kpti_supervisor_page(pml4_phys: u64, addr: u64, writable: bool, ex
     if !executable {
         flags |= PTE_NX;
     }
-    *pt.add(pt_idx) = (addr & !0xFFF) | flags;
+    install_page(pml4_phys, addr, addr, flags);
 }
 
 /// Create a KPTI-isolated 4-level page table (CR3) for a Ring 3 process.
@@ -176,13 +170,8 @@ pub fn destroy_user_address_space(proc_idx: usize, pml4_phys: u64) {
                     let pt = pt_phys as *const u64;
                     for pt_i in 0..512usize {
                         let e4 = *pt.add(pt_i);
-                        if (e4 & PTE_PRESENT) == 0 || (e4 & PTE_USER) == 0 {
-                            continue;
-                        }
-                        let pa = e4 & 0x000F_FFFF_FFFF_F000;
-                        // Only free private RAM frames (skip MMIO and refcounted SharedRegions)
-                        if (*(&raw const FRAME_ALLOC)).contains(pa) && !is_shared_phys(pa) {
-                            free_contiguous_unlocked(pa, 1);
+                        if e4 & (PTE_PRESENT | PTE_PRIVATE) == (PTE_PRESENT | PTE_PRIVATE) {
+                            free_contiguous_unlocked(e4 & PHYS_MASK, 1);
                         }
                     }
                     free_contiguous_unlocked(pt_phys, 1);
@@ -194,19 +183,10 @@ pub fn destroy_user_address_space(proc_idx: usize, pml4_phys: u64) {
         free_contiguous_unlocked(pml4_phys, 1);
 
         // Release refcounted shared regions held by this process
-        let mask = 1u8 << (proc_idx as u8);
         let regions = &mut *(&raw mut SHARED_REGIONS);
-        for r in regions.iter_mut() {
-            if r.active && (r.holders_mask & mask) != 0 {
-                r.holders_mask &= !mask;
-                if r.holders_mask == 0 {
-                    if r.dma_mapped {
-                        iommu::unmap_nic_dma_range(r.phys_base, r.num_pages);
-                    }
-                    free_contiguous_unlocked(r.phys_base, r.num_pages);
-                    r.active = false;
-                }
-            }
+        for r in regions.iter_mut().filter(|r| r.active) {
+            r.refs.exit(proc_idx);
+            r.reclaim_if_unused();
         }
 
         // Reset process memory quota
@@ -267,6 +247,9 @@ pub fn copy_from_user_phys(pml4_phys: u64, user_ptr: u64, dst: &mut [u8]) -> boo
             Some(v) => v,
             None => return false,
         };
+        if pa_page >= kernel_model::DMA_PHYS_MAX {
+            return false; // Device registers are not ordinary memory for byte copies.
+        }
         let page_off = (va & 0xFFF) as usize;
         let chunk = (PAGE_SIZE - page_off).min(dst.len() - off);
         unsafe {
@@ -277,6 +260,24 @@ pub fn copy_from_user_phys(pml4_phys: u64, user_ptr: u64, dst: &mut [u8]) -> boo
             );
         }
         off += chunk;
+    }
+    true
+}
+
+/// Validate the whole output before a syscall commits its resources. User processes
+/// are single-threaded, and only the running process can change its own mappings.
+pub fn writable_user_buffer(root: u64, ptr: u64, bytes: usize) -> bool {
+    if ptr < USER_VA_MIN || ptr.saturating_add(bytes as u64) > USER_VA_MAX {
+        return false;
+    }
+    let mut page = ptr & !0xfff;
+    while page < ptr + bytes as u64 {
+        if !lookup_user_pte(root, page)
+            .is_some_and(|(pa, flags)| flags & PTE_WRITABLE != 0 && pa < kernel_model::DMA_PHYS_MAX)
+        {
+            return false;
+        }
+        page += PAGE_SIZE as u64;
     }
     true
 }
@@ -317,7 +318,7 @@ pub fn write_user_u64_phys(pml4_phys: u64, user_ptr: u64, val: u64) -> bool {
 
 /// Map a 4 KiB physical page into a user process's CR3, enforcing `kernel_model`
 /// spatial boundary and hardware W^X (PTE_NX) invariants.
-pub fn map_user_page(
+pub fn map_private_user_page(
     pml4_phys: u64,
     vaddr: u64,
     paddr: u64,
@@ -326,162 +327,205 @@ pub fn map_user_page(
 ) -> Result<(), i64> {
     let validated = validate_user_mapping(vaddr, writable, executable).map_err(|_| -22i64)?;
 
-    let pml4_idx = ((validated.vaddr >> 39) & 0x1FF) as usize;
-    let pdpt_idx = ((validated.vaddr >> 30) & 0x1FF) as usize;
-    let pd_idx = ((validated.vaddr >> 21) & 0x1FF) as usize;
-    let pt_idx = ((validated.vaddr >> 12) & 0x1FF) as usize;
-
-    unsafe {
-        let pml4 = pml4_phys as *mut u64;
-        let pdpt = ensure_table(pml4.add(pml4_idx));
-        let pd = ensure_table(pdpt.add(pdpt_idx));
-        let pt = ensure_table(pd.add(pd_idx));
-
-        let mut flags = PTE_PRESENT | PTE_USER;
-        if validated.writable {
-            flags |= PTE_WRITABLE;
-        }
-        if validated.no_execute {
-            flags |= PTE_NX;
-        }
-        *pt.add(pt_idx) = (paddr & !0xFFF) | flags;
+    let _g = MM_LOCK.lock();
+    let mut flags = PTE_PRESENT | PTE_USER | PTE_PRIVATE;
+    if validated.writable {
+        flags |= PTE_WRITABLE;
     }
+    if validated.no_execute {
+        flags |= PTE_NX;
+    }
+    unsafe { install_page(pml4_phys, vaddr, paddr, flags) };
     Ok(())
 }
 
-/// Map a 4 KiB uncacheable, non-executable MMIO page into a Ring 3 address space.
-pub fn map_user_mmio_page(pml4_phys: u64, vaddr: u64, paddr: u64) -> Result<(), i64> {
-    let validated = validate_user_mapping(vaddr, true, false).map_err(|_| -22i64)?;
-    let pml4_idx = ((validated.vaddr >> 39) & 0x1FF) as usize;
-    let pdpt_idx = ((validated.vaddr >> 30) & 0x1FF) as usize;
-    let pd_idx = ((validated.vaddr >> 21) & 0x1FF) as usize;
-    let pt_idx = ((validated.vaddr >> 12) & 0x1FF) as usize;
-    unsafe {
-        let pml4 = pml4_phys as *mut u64;
-        let pdpt = ensure_table(pml4.add(pml4_idx));
-        let pd = ensure_table(pdpt.add(pdpt_idx));
-        let pt = ensure_table(pd.add(pd_idx));
-        let flags = PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX | (1 << 3) | (1 << 4);
-        *pt.add(pt_idx) = (paddr & !0xFFF) | flags;
+// Caller holds MM_LOCK. All dynamic mappings reserve space before installing any leaf.
+unsafe fn install_page(root: u64, va: u64, pa: u64, flags: u64) {
+    let mut table = root as *mut u64;
+    for shift in TABLE_SHIFTS {
+        let entry = table.add(((va >> shift) & 511) as usize);
+        if *entry & PTE_PRESENT == 0 {
+            *entry = alloc_contiguous_unlocked(1) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+        }
+        table = (*entry & PHYS_MASK) as *mut u64;
     }
-    Ok(())
+    *table.add(((va >> 12) & 511) as usize) = pa | flags;
 }
 
-unsafe fn ensure_table(entry: *mut u64) -> *mut u64 {
-    let val = *entry;
-    if (val & PTE_PRESENT) != 0 {
-        debug_assert!((val & PTE_HUGE) == 0, "cannot split huge supervisor page");
-        (val & 0x000F_FFFF_FFFF_F000) as *mut u64
-    } else {
-        let frame = alloc_frame();
-        *entry = frame | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
-        frame as *mut u64
+unsafe fn mapping_cost(
+    root: u64,
+    base: u64,
+    pages: usize,
+    phys: Option<u64>,
+) -> Result<usize, i64> {
+    mapping_table_frames(root, base, pages, phys, |table, index| {
+        *(table as *const u64).add(index)
+    })
+}
+
+unsafe fn install_range(root: u64, va: u64, pa: u64, pages: usize, flags: u64) {
+    for page in 0..pages {
+        let offset = (page * PAGE_SIZE) as u64;
+        install_page(
+            root,
+            va + offset,
+            pa + offset,
+            flags | PTE_USER | PTE_PRESENT | PTE_NX,
+        );
     }
+}
+
+unsafe fn charge_frames(proc_idx: usize, frames: usize, reserve: usize) -> Result<(), i64> {
+    if (*(&raw const FRAME_ALLOC)).free_frames() < frames + reserve {
+        return Err(-12);
+    }
+    (*(&raw mut QUOTAS))
+        .charge(proc_idx, frames)
+        .map_err(|_| -12i64)
+}
+
+pub fn map_user_mmio(
+    proc_idx: usize,
+    root: u64,
+    va: u64,
+    pa: u64,
+    pages: usize,
+) -> Result<(), i64> {
+    let _g = MM_LOCK.lock();
+    unsafe {
+        charge_frames(proc_idx, mapping_cost(root, va, pages, Some(pa))?, 0)?;
+        install_range(root, va, pa, pages, PTE_WRITABLE | (1 << 3) | (1 << 4));
+    }
+    Ok(())
 }
 
 #[derive(Copy, Clone)]
 struct SharedRegion {
-    obj_id: u32,
     phys_base: u64,
     num_pages: usize,
-    holders_mask: u8,
+    refs: RegionRefs,
     dma_mapped: bool,
     active: bool,
+}
+
+impl SharedRegion {
+    // MM_LOCK protects both reference counts and the underlying frames.
+    unsafe fn reclaim_if_unused(&mut self) {
+        if self.refs.unused() {
+            if self.dma_mapped {
+                iommu::unmap_nic_dma_range(self.phys_base, self.num_pages);
+            }
+            free_contiguous_unlocked(self.phys_base, self.num_pages);
+            self.active = false;
+        }
+    }
+}
+
+pub fn update_shmem_cap(obj_id: u32, granted: bool) {
+    let _g = MM_LOCK.lock();
+    unsafe {
+        let regions = &mut *(&raw mut SHARED_REGIONS);
+        let r = &mut regions[obj_id as usize];
+        debug_assert!(r.active);
+        if granted {
+            r.refs.grant();
+        } else {
+            r.refs.revoke();
+            r.reclaim_if_unused();
+        }
+    }
 }
 
 const MAX_SHARED_REGIONS: usize = 16;
 
 static mut SHARED_REGIONS: [SharedRegion; MAX_SHARED_REGIONS] = [SharedRegion {
-    obj_id: 0,
     phys_base: 0,
     num_pages: 0,
-    holders_mask: 0,
+    refs: RegionRefs::EMPTY,
     dma_mapped: false,
     active: false,
 }; MAX_SHARED_REGIONS];
 
-static mut NEXT_OBJ_ID: u32 = 1;
-
-unsafe fn is_shared_phys(pa: u64) -> bool {
-    let regions = &*(&raw const SHARED_REGIONS);
-    for r in regions.iter() {
-        if r.active {
-            let end = r.phys_base + (r.num_pages * PAGE_SIZE) as u64;
-            if pa >= r.phys_base && pa < end {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Allocate a quota-checked, refcounted physical shared-memory object.
+/// Reserve the region, quota, DMA domain and complete VA window as one operation.
 pub fn create_shared_region(
-    owner_idx: usize,
-    num_pages: usize,
-    dma_mapped: bool,
+    owner: usize,
+    root: u64,
+    va: u64,
+    pages: usize,
+    dma: bool,
 ) -> Result<(u32, u64), i64> {
-    if num_pages == 0 || num_pages > 1024 {
-        return Err(-1);
-    }
     let _g = MM_LOCK.lock();
     unsafe {
-        (*(&raw mut QUOTAS))
-            .charge(owner_idx, num_pages)
-            .map_err(|_| -12i64)?;
+        let tables = mapping_cost(root, va, pages, None)?;
         let regions = &mut *(&raw mut SHARED_REGIONS);
-        for r in regions.iter_mut() {
-            if !r.active {
-                let obj_id = NEXT_OBJ_ID;
-                NEXT_OBJ_ID += 1;
-                let phys_base = alloc_contiguous_unlocked(num_pages);
-                *r = SharedRegion {
-                    obj_id,
-                    phys_base,
-                    num_pages,
-                    holders_mask: 1u8 << (owner_idx as u8),
-                    dma_mapped,
-                    active: true,
-                };
-                return Ok((obj_id, phys_base));
+        let (index, region) = regions
+            .iter_mut()
+            .enumerate()
+            .find(|(_, r)| !r.active)
+            .ok_or(-3i64)?;
+        let charge = pages + tables;
+        // A contiguous range in the low 128 MiB needs at most one VT-d directory
+        // and one leaf table per touched 2 MiB interval (including an unaligned start).
+        let dma_reserve = if dma {
+            1 + (pages + 511).div_ceil(512)
+        } else {
+            0
+        };
+        charge_frames(owner, charge, dma_reserve)?;
+        let pa = match (*(&raw mut FRAME_ALLOC)).alloc_contiguous(pages) {
+            Ok(pa) => pa,
+            Err(_) => {
+                (*(&raw mut QUOTAS)).release(owner, charge);
+                return Err(-12);
+            }
+        };
+        ptr::write_bytes(pa as *mut u8, 0, pages * PAGE_SIZE);
+        if dma {
+            if let Err(err) = iommu::map_nic_dma_range(pa, pages) {
+                free_contiguous_unlocked(pa, pages);
+                (*(&raw mut QUOTAS)).release(owner, charge);
+                return Err(err);
             }
         }
-        (*(&raw mut QUOTAS)).release(owner_idx, num_pages);
+        install_range(root, va, pa, pages, PTE_WRITABLE);
+        let mut refs = RegionRefs::EMPTY;
+        refs.grant();
+        refs.map(owner);
+        *region = SharedRegion {
+            phys_base: pa,
+            num_pages: pages,
+            refs,
+            dma_mapped: dma,
+            active: true,
+        };
+        Ok((index as u32, pa))
     }
-    Err(-3)
 }
 
-/// Map a capability-authorized shared region into `pml4_phys` with NX=1 (non-executable)
-/// and record `proc_idx` in `holders_mask` for refcounted teardown.
+/// Allocate one DMA page-table frame while the shared-region operation holds MM_LOCK.
+pub unsafe fn alloc_dma_table_frame() -> u64 {
+    alloc_contiguous_unlocked(1)
+}
+
 pub fn map_shared_region(
     proc_idx: usize,
-    pml4_phys: u64,
+    root: u64,
     obj_id: u32,
-    vaddr_base: u64,
+    va: u64,
     writable: bool,
-) -> Result<(u64, usize), i64> {
-    let (phys_base, num_pages) = {
-        let _g = MM_LOCK.lock();
-        unsafe {
-            let regions = &mut *(&raw mut SHARED_REGIONS);
-            let mut found = None;
-            for r in regions.iter_mut() {
-                if r.active && r.obj_id == obj_id {
-                    r.holders_mask |= 1u8 << (proc_idx as u8);
-                    found = Some((r.phys_base, r.num_pages));
-                    break;
-                }
-            }
-            match found {
-                Some(v) => v,
-                None => return Err(-5),
-            }
-        }
-    };
-    for i in 0..num_pages {
-        let va = vaddr_base + (i * PAGE_SIZE) as u64;
-        let pa = phys_base + (i * PAGE_SIZE) as u64;
-        map_user_page(pml4_phys, va, pa, writable, false)?;
+) -> Result<(), i64> {
+    let _g = MM_LOCK.lock();
+    unsafe {
+        let regions = &mut *(&raw mut SHARED_REGIONS);
+        let r = regions
+            .get_mut(obj_id as usize)
+            .filter(|r| r.active)
+            .ok_or(-5i64)?;
+        let tables = mapping_cost(root, va, r.num_pages, Some(r.phys_base))?;
+        charge_frames(proc_idx, tables, 0)?;
+        let flags = if writable { PTE_WRITABLE } else { 0 };
+        install_range(root, va, r.phys_base, r.num_pages, flags);
+        r.refs.map(proc_idx);
+        Ok(())
     }
-    Ok((phys_base, num_pages))
 }

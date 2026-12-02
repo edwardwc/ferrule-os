@@ -4,7 +4,8 @@ use core::arch::{
 };
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_model::{
-    ObjKind, RIGHT_DMA, RIGHT_GRANT, RIGHT_READ, RIGHT_WRITE, USER_VA_MAX, USER_VA_MIN,
+    ObjKind, RIGHT_CONSOLE, RIGHT_DMA, RIGHT_GRANT, RIGHT_IO_PORT, RIGHT_READ, RIGHT_WRITE,
+    USER_VA_MAX, USER_VA_MIN,
 };
 use shared::syscall::*;
 
@@ -176,15 +177,6 @@ fn copy_from_user(dst: &mut [u8], user_ptr: u64) -> bool {
     mm::copy_from_user_phys(cr3, user_ptr, dst)
 }
 
-/// KPTI-safe checked write of a single `u64` to Ring 3 user memory via page-table translation.
-fn write_user_u64(user_ptr: u64, val: u64) -> bool {
-    if user_ptr < USER_VA_MIN || user_ptr.saturating_add(8) > USER_VA_MAX {
-        return false;
-    }
-    let cr3 = proc::current().cr3;
-    mm::write_user_u64_phys(cr3, user_ptr, val)
-}
-
 unsafe fn init_syscall_msrs() {
     let efer = rdmsr(MSR_EFER);
     wrmsr(MSR_EFER, efer | 1); // EFER.SCE
@@ -225,7 +217,12 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
             proc::schedule(frame, false, 0);
         }
         SYS_LOG => {
-            let mut buf = [0u8; 512];
+            let idx = proc::current().idx;
+            if proc::with_cnodes(|c| c.find_with_rights(idx, ObjKind::Console, RIGHT_CONSOLE)).is_none() {
+                frame.rax = (-13i64) as u64;
+                return;
+            }
+            let mut buf = [0u8; LOG_BUFFER_BYTES];
             let len = (a1 as usize).min(buf.len());
             if !copy_from_user(&mut buf[..len], a0) {
                 frame.rax = (-14i64) as u64;
@@ -240,42 +237,24 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
             let vaddr_hint = a1;
             let out_phys_ptr = a2;
 
-            let (obj_id, phys_base) = match mm::create_shared_region(p.idx, num_pages, p.has_dma) {
-                Ok(v) => v,
-                Err(e) => {
-                    frame.rax = e as u64;
-                    return;
+            let result = proc::with_cnodes(|nodes| {
+                let dma = nodes.find_with_rights(p.idx, ObjKind::IoPort, RIGHT_DMA).is_some();
+                if out_phys_ptr != 0 && (!dma || !mm::writable_user_buffer(p.cr3, out_phys_ptr, 8)) {
+                    return Err(-13);
                 }
-            };
-
-            if let Err(e) = mm::map_shared_region(p.idx, p.cr3, obj_id, vaddr_hint, true) {
-                frame.rax = e as u64;
-                return;
-            }
-
-            let mut rights = RIGHT_READ | RIGHT_WRITE | RIGHT_GRANT;
-            if p.has_dma {
-                rights |= RIGHT_DMA;
-                if let Err(e) = iommu::map_nic_dma_range(phys_base, num_pages) {
-                    frame.rax = e as u64;
-                    return;
+                nodes.find_first(p.idx, ObjKind::Empty).ok_or(-12i64)?;
+                let (obj, phys) = mm::create_shared_region(p.idx, p.cr3, vaddr_hint, num_pages, dma)?;
+                let mut rights = RIGHT_READ | RIGHT_WRITE | RIGHT_GRANT;
+                if dma {
+                    rights |= RIGHT_DMA;
                 }
-            }
-            let cap_slot = match proc::with_cnodes(|c| c.mint(p.idx, ObjKind::Shmem, obj_id, rights)) {
-                Ok(slot) => slot,
-                Err(_) => {
-                    frame.rax = (-12i64) as u64;
-                    return;
+                let slot = nodes.mint(p.idx, ObjKind::Shmem, obj, rights).expect("reserved CNode slot");
+                if out_phys_ptr != 0 {
+                    assert!(mm::write_user_u64_phys(p.cr3, out_phys_ptr, phys));
                 }
-            };
-
-            if out_phys_ptr != 0 {
-                if !p.has_dma || !write_user_u64(out_phys_ptr, phys_base) {
-                    frame.rax = (-13i64) as u64;
-                    return;
-                }
-            }
-            frame.rax = cap_slot as u64;
+                Ok(slot as i64)
+            });
+            frame.rax = result.unwrap_or_else(|err| err) as u64;
         }
         SYS_SHMEM_MAP => {
             let p = proc::current();
@@ -305,17 +284,14 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
             let src_slot = a1 as usize;
             let req_rights = a2 as u32;
 
-            let dst_idx = match proc::pid_to_idx(target_pid) {
-                Some(idx) => idx,
-                None => {
-                    frame.rax = (-3i64) as u64; // ESRCH
-                    return;
-                }
-            };
-            match proc::with_cnodes(|c| c.grant(p.idx, src_slot, dst_idx, req_rights)) {
-                Ok(dst_slot) => frame.rax = dst_slot as u64,
-                Err(_) => frame.rax = (-13i64) as u64, // EPERM (escalation or missing RIGHT_GRANT)
+            if a2 != u64::from(req_rights) {
+                frame.rax = (-13i64) as u64;
+                return;
             }
+            frame.rax = match proc::grant_cap(p.idx, src_slot, target_pid, req_rights) {
+                Ok(slot) => slot as u64,
+                Err(err) => err as u64,
+            };
         }
         SYS_CAP_FIND_SHMEM => {
             let p = proc::current();
@@ -326,7 +302,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         }
         SYS_CAP_REVOKE => {
             let p = proc::current();
-            match proc::with_cnodes(|c| c.revoke(p.idx, a0 as usize)) {
+            match proc::revoke_cap(p.idx, a0 as usize) {
                 Ok(()) => frame.rax = 0,
                 Err(_) => frame.rax = (-13i64) as u64,
             }
@@ -343,7 +319,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_MAP_NIC_MMIO => {
             let out_ptr = a0;
             let p = proc::current();
-            if proc::with_cnodes(|c| c.find_first(p.idx, ObjKind::IoPort)).is_none() {
+            if proc::with_cnodes(|c| c.find_with_rights(p.idx, ObjKind::IoPort, RIGHT_IO_PORT)).is_none() {
                 frame.rax = (-13i64) as u64; // EPERM
                 return;
             }
@@ -355,27 +331,21 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
                 }
             };
             let base_va = shared::NIC_MMIO_VADDR;
-            for i in 0..info.mmio_pages {
-                let va = base_va + (i * shared::PAGE_SIZE) as u64;
-                let pa = info.mmio_phys + (i * shared::PAGE_SIZE) as u64;
-                if let Err(e) = mm::map_user_mmio_page(p.cr3, va, pa) {
-                    frame.rax = e as u64;
-                    return;
-                }
-            }
             let layout_bytes = unsafe {
                 core::slice::from_raw_parts(
                     &info.layout as *const shared::VirtioMmioLayout as *const u8,
                     core::mem::size_of::<shared::VirtioMmioLayout>(),
                 )
             };
-            if out_ptr < USER_VA_MIN
-                || out_ptr.saturating_add(layout_bytes.len() as u64) > USER_VA_MAX
-                || !mm::copy_to_user_phys(p.cr3, out_ptr, layout_bytes)
-            {
+            if !mm::writable_user_buffer(p.cr3, out_ptr, layout_bytes.len()) {
                 frame.rax = (-14i64) as u64;
                 return;
             }
+            if let Err(err) = mm::map_user_mmio(p.idx, p.cr3, base_va, info.mmio_phys, info.mmio_pages) {
+                frame.rax = err as u64;
+                return;
+            }
+            assert!(mm::copy_to_user_phys(p.cr3, out_ptr, layout_bytes));
             frame.rax = base_va;
         }
         SYS_GET_PREEMPT_TICKS => {

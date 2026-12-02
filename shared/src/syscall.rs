@@ -1,6 +1,8 @@
 use core::arch::asm;
 use core::fmt;
 
+pub const LOG_BUFFER_BYTES: usize = 512;
+
 pub const SYS_YIELD: u64 = 0;
 pub const SYS_LOG: u64 = 1;
 pub const SYS_SHMEM_CREATE: u64 = 2;
