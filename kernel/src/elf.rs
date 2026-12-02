@@ -1,4 +1,4 @@
-use core::ptr;
+use core::{mem::size_of, ptr};
 use shared::PAGE_SIZE;
 
 use crate::mm;
@@ -40,21 +40,45 @@ const PF_W: u32 = 2;
 /// Load a static ELF64 binary into an isolated Ring 3 CR3, enforcing hardware W^X.
 pub fn load_elf(pml4_phys: u64, elf_bytes: &[u8]) -> u64 {
     assert!(elf_bytes.len() >= core::mem::size_of::<Elf64Ehdr>());
-    let ehdr = unsafe { &*(elf_bytes.as_ptr() as *const Elf64Ehdr) };
+    let ehdr = unsafe { ptr::read_unaligned(elf_bytes.as_ptr().cast::<Elf64Ehdr>()) };
     assert_eq!(&ehdr.e_ident[0..4], b"\x7fELF", "invalid ELF magic");
     assert_eq!(ehdr.e_ident[4], 2, "expected ELF64");
 
-    for i in 0..ehdr.e_phnum as usize {
-        let ph_off = ehdr.e_phoff as usize + i * ehdr.e_phentsize as usize;
-        let phdr = unsafe { &*(elf_bytes.as_ptr().add(ph_off) as *const Elf64Phdr) };
+    assert_eq!(
+        (ehdr.e_ident[5], ehdr.e_machine),
+        (1, 62),
+        "expected little-endian x86-64"
+    );
+    let ph_size = usize::from(ehdr.e_phentsize);
+    assert!(ph_size >= size_of::<Elf64Phdr>());
+    let ph_bytes = usize::from(ehdr.e_phnum) * ph_size;
+    let headers = elf_bytes
+        .get(ehdr.e_phoff as usize..)
+        .and_then(|tail| tail.get(..ph_bytes))
+        .expect("ELF program headers");
+    for bytes in headers.chunks_exact(ph_size) {
+        let phdr = unsafe { ptr::read_unaligned(bytes.as_ptr().cast::<Elf64Phdr>()) };
         if phdr.p_type != PT_LOAD || phdr.p_memsz == 0 {
             continue;
         }
 
+        assert!(phdr.p_filesz <= phdr.p_memsz);
+        let segment_data = if phdr.p_filesz == 0 {
+            &[][..]
+        } else {
+            elf_bytes.get(phdr.p_offset as usize..)
+                .and_then(|tail| tail.get(..phdr.p_filesz as usize)).expect("ELF segment data")
+        };
+        let mem_end = phdr
+            .p_vaddr
+            .checked_add(phdr.p_memsz)
+            .expect("ELF segment overflow");
+        assert!(phdr.p_vaddr >= kernel_model::USER_VA_MIN && mem_end <= kernel_model::USER_VA_MAX);
         let writable = (phdr.p_flags & PF_W) != 0;
         let executable = (phdr.p_flags & PF_X) != 0;
+        assert!(!(writable && executable), "writable executable ELF segment");
         let seg_start = phdr.p_vaddr & !0xFFF;
-        let seg_end = (phdr.p_vaddr + phdr.p_memsz + 0xFFF) & !0xFFF;
+        let seg_end = (mem_end + 0xFFF) & !0xFFF;
 
         let mut va = seg_start;
         while va < seg_end {
@@ -83,11 +107,11 @@ pub fn load_elf(pml4_phys: u64, elf_bytes: &[u8]) -> u64 {
             let copy_end = page_end.min(file_end);
             if copy_start < copy_end {
                 let dst_off = (copy_start - page_start) as usize;
-                let src_off = (phdr.p_offset + (copy_start - file_start)) as usize;
+                let src_off = (copy_start - file_start) as usize;
                 let len = (copy_end - copy_start) as usize;
                 unsafe {
                     ptr::copy_nonoverlapping(
-                        elf_bytes.as_ptr().add(src_off),
+                        segment_data[src_off..src_off + len].as_ptr(),
                         (frame as *mut u8).add(dst_off),
                         len,
                     );
