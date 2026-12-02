@@ -356,6 +356,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sequential_client_ports_spread_across_buckets_in_both_address_orders() {
+        for (client, server) in [(0x0a00_0202, 0x0a00_020f), (0x0a00_020f, 0x0a00_0202)] {
+            let mut buckets = [false; SHARD_BUCKETS];
+            for port in 10000..10000 + SHARD_BUCKETS as u16 {
+                let key = FlowKey::canonical(client, server, port, 443, 6);
+                let reverse = FlowKey::canonical(server, client, 443, port, 6);
+                assert_eq!(key, reverse);
+                buckets[key.symmetric_hash() as usize & SHARD_MASK] = true;
+            }
+            assert!(buckets.iter().all(|used| *used));
+        }
+    }
+
+    #[test]
     fn open_addressed_shard_o1_lookup_and_collision() {
         let mut shard = ConntrackShard::new();
         for i in 0..100u16 {

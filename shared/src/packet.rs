@@ -166,14 +166,15 @@ impl FlowKey {
         }
     }
 
-    /// Symmetric FNV-1a style hash for deterministic shard routing.
+    /// Hash each canonical endpoint field separately so either port affects the bucket bits.
     #[inline]
     pub fn symmetric_hash(&self) -> u32 {
         let mut h: u32 = 0x811c_9dc5;
         for &w in &[
             self.ip_a,
             self.ip_b,
-            ((self.port_a as u32) << 16) | (self.port_b as u32),
+            u32::from(self.port_a),
+            u32::from(self.port_b),
             self.proto as u32,
         ] {
             h ^= w;
