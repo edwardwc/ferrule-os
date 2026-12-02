@@ -83,8 +83,14 @@ pub fn sys_yield() {
 
 #[inline]
 pub fn sys_log(s: &str) {
+    for chunk in s.as_bytes().chunks(LOG_BUFFER_BYTES) {
+        write_log_chunk(chunk);
+    }
+}
+
+fn write_log_chunk(chunk: &[u8]) {
     unsafe {
-        syscall2(SYS_LOG, s.as_ptr() as u64, s.len() as u64);
+        syscall2(SYS_LOG, chunk.as_ptr() as u64, chunk.len() as u64);
     }
 }
 
@@ -208,10 +214,46 @@ impl fmt::Write for LogWriter {
     }
 }
 
+/// Format ordinary guest log lines into a single syscall so CPU cores cannot
+/// interleave their formatting fragments. Longer lines stream in bounded chunks.
+pub fn log_line(args: fmt::Arguments<'_>) {
+    use fmt::Write;
+
+    struct Line {
+        bytes: [u8; LOG_BUFFER_BYTES],
+        len: usize,
+    }
+
+    impl fmt::Write for Line {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let mut rest = s.as_bytes();
+            while !rest.is_empty() {
+                let n = (self.bytes.len() - self.len).min(rest.len());
+                self.bytes[self.len..self.len + n].copy_from_slice(&rest[..n]);
+                self.len += n;
+                rest = &rest[n..];
+                if self.len == self.bytes.len() {
+                    write_log_chunk(&self.bytes);
+                    self.len = 0;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut line = Line {
+        bytes: [0; LOG_BUFFER_BYTES],
+        len: 0,
+    };
+    let _ = writeln!(line, "{args}");
+    if line.len != 0 {
+        write_log_chunk(&line.bytes[..line.len]);
+    }
+}
+
 #[macro_export]
 macro_rules! uprintln {
     ($($arg:tt)*) => {{
-        use core::fmt::Write;
-        let _ = core::writeln!($crate::syscall::LogWriter, $($arg)*);
+        $crate::syscall::log_line(core::format_args!($($arg)*));
     }};
 }
