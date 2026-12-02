@@ -9,12 +9,11 @@ use shared::firewall::{
     STATE_ESTABLISHED, STATE_NEW, STATE_SYN_RECV,
 };
 use shared::packet::{
-    ConntrackDecision, FlowKey, FlowState, PacketPool, Verdict, READY_CT, READY_NIC,
-    STAGE_CT_DONE, STAGE_NIC_DONE,
+    ConntrackDecision, FlowKey, FlowState, PacketDesc, PacketPool, ParsedFrame, Verdict, READY_CT,
+    READY_NIC, STAGE_CT_DONE, STAGE_NIC_DONE,
 };
 use shared::syscall::{
-    current_cpl, sys_cap_find_shmem, sys_exit, sys_get_pid, sys_get_ticks, sys_shmem_map,
-    sys_yield,
+    current_cpl, sys_cap_find_shmem, sys_exit, sys_get_pid, sys_get_ticks, sys_shmem_map, sys_yield,
 };
 use shared::{uprintln, CT_POOL_VADDR};
 
@@ -113,13 +112,107 @@ fn build_initial_ruleset() -> RuleSet {
     rs
 }
 
+fn classify(
+    pool: &PacketPool,
+    desc: PacketDesc,
+    shards: &mut [ConntrackShard; NUM_SHARDS],
+    firewall: &AtomicFirewall,
+) -> Option<ConntrackDecision> {
+    let packet = match ParsedFrame::parse(desc.frame(pool)?)? {
+        ParsedFrame::Arp { payload_len } => {
+            return Some(ConntrackDecision {
+                slot_idx: desc.slot_idx,
+                eth_offset: desc.eth_offset,
+                eth_len: desc.eth_len,
+                flow_id: 0,
+                shard_id: 0,
+                proto: 0,
+                state: FlowState::Established as u8,
+                verdict: Verdict::Allow as u8,
+                src_ip: 0,
+                dst_ip: 0,
+                src_port: 0,
+                dst_port: 0,
+                payload_offset: 14,
+                payload_len,
+            });
+        }
+        ParsedFrame::Ipv4(packet) => packet,
+    };
+    let shared::packet::Ipv4Packet {
+        src_ip,
+        dst_ip,
+        proto,
+        src_port,
+        dst_port,
+        tcp_flags,
+        payload_offset,
+        payload_len,
+    } = packet;
+    let key = FlowKey::canonical(src_ip, dst_ip, src_port, dst_port, proto);
+    let hash = key.symmetric_hash();
+    let shard_id = (hash as usize & (NUM_SHARDS - 1)) as u8;
+    let now = sys_get_ticks();
+    let (flow_id, mut state, pkts) = shards[shard_id as usize]
+        .lookup_or_insert(shard_id, key, hash, proto, tcp_flags, now);
+
+    if proto == 17 && pkts >= 2 {
+        state = FlowState::Established;
+    }
+
+    let (verdict, fw_gen) = firewall.evaluate(src_ip, dst_ip, proto, dst_port, state);
+
+    let proto_str = match proto {
+        6 => "TCP",
+        17 => "UDP",
+        1 => "ICMP",
+        _ => "IP",
+    };
+    uprintln!(
+        "[CT  R3] slot={} {} {}:{} -> {}:{} | shard={} flow={:#x} pkts={} state={} fw_gen={} -> {}",
+        desc.slot_idx,
+        proto_str,
+        src_ip & 0xFF,
+        src_port,
+        dst_ip & 0xFF,
+        dst_port,
+        shard_id,
+        flow_id,
+        pkts,
+        state_name(state),
+        fw_gen,
+        if verdict == Verdict::Allow {
+            "ALLOW"
+        } else {
+            "DROP"
+        }
+    );
+
+    (verdict == Verdict::Allow).then_some(ConntrackDecision {
+        slot_idx: desc.slot_idx,
+        eth_offset: desc.eth_offset,
+        eth_len: desc.eth_len,
+        flow_id,
+        shard_id,
+        proto,
+        state: state as u8,
+        verdict: verdict as u8,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        payload_offset,
+        payload_len,
+    })
+}
+
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start() -> ! {
     let cpl = current_cpl();
     let pid = sys_get_pid();
     uprintln!(
-        "[CT  R3] started pid={} CPL={} (O(1) open-addressed shards + AtomicFirewall)",
+        "[CT  R3] started pid={} CPL={} (bounded open-addressed shards + AtomicFirewall)",
         pid,
         cpl
     );
@@ -149,128 +242,19 @@ pub extern "C" fn _start() -> ! {
 
     loop {
         if let Some(desc) = pool.rx_to_ct.try_pop() {
-            let slot_idx = desc.slot_idx as usize;
-            let eth_off = desc.eth_offset as usize;
-            let eth_len = desc.eth_len as usize;
-            let frame = &pool.slots[slot_idx].data[eth_off..eth_off + eth_len];
             pool.ct_processed.fetch_add(1, Ordering::Relaxed);
-
-            if eth_len < 14 {
-                let _ = pool.ct_free_to_nic.try_push(desc.slot_idx);
-                continue;
-            }
-            let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-
-            if ethertype == 0x0806 {
-                uprintln!(
-                    "[CT  R3] slot={} ARP frame ({}B, HW DMA={}) -> ALLOW (bypass L4) -> POSIX",
-                    slot_idx,
-                    eth_len,
-                    desc.flags
-                );
+            if let Some(decision) = classify(pool, desc, shards, &firewall) {
                 pool.ct_allowed.fetch_add(1, Ordering::Relaxed);
-                let dec = ConntrackDecision {
-                    slot_idx: desc.slot_idx,
-                    eth_offset: desc.eth_offset,
-                    eth_len: desc.eth_len,
-                    flow_id: 0,
-                    shard_id: 0,
-                    proto: 0,
-                    state: FlowState::Established as u8,
-                    verdict: Verdict::Allow as u8,
-                    src_ip: 0,
-                    dst_ip: 0,
-                    src_port: 0,
-                    dst_port: 0,
-                    payload_offset: 14,
-                    payload_len: (eth_len - 14) as u16,
-                };
-                while pool.ct_to_posix.try_push(dec).is_err() {
-                    sys_yield();
-                }
-                continue;
-            }
-
-            if ethertype != 0x0800 || eth_len < 34 {
-                pool.ct_dropped.fetch_add(1, Ordering::Relaxed);
-                let _ = pool.ct_free_to_nic.try_push(desc.slot_idx);
-                continue;
-            }
-
-            let proto = frame[23];
-            let src_ip = u32::from_be_bytes([frame[26], frame[27], frame[28], frame[29]]);
-            let dst_ip = u32::from_be_bytes([frame[30], frame[31], frame[32], frame[33]]);
-            let src_port = u16::from_be_bytes([frame[34], frame[35]]);
-            let dst_port = u16::from_be_bytes([frame[36], frame[37]]);
-            let tcp_flags = if proto == 6 && eth_len >= 48 {
-                frame[47]
-            } else {
-                0
-            };
-            let l4_hdr_len = if proto == 6 { 20 } else { 8 };
-            let payload_off = 34 + l4_hdr_len;
-            let payload_len = eth_len.saturating_sub(payload_off);
-
-            let key = FlowKey::canonical(src_ip, dst_ip, src_port, dst_port, proto);
-            let hash = key.symmetric_hash();
-            let shard_id = (hash as usize & (NUM_SHARDS - 1)) as u8;
-            let now = sys_get_ticks();
-            let (flow_id, mut state, pkts) = shards[shard_id as usize]
-                .lookup_or_insert(shard_id, key, hash, proto, tcp_flags, now);
-
-            if proto == 17 && pkts >= 2 {
-                state = FlowState::Established;
-            }
-
-            let (verdict, fw_gen) = firewall.evaluate(src_ip, dst_ip, proto, dst_port, state);
-
-            let proto_str = match proto {
-                6 => "TCP",
-                17 => "UDP",
-                1 => "ICMP",
-                _ => "IP",
-            };
-            uprintln!(
-                "[CT  R3] slot={} {} {}:{} -> {}:{} | shard={} flow={:#x} pkts={} state={} fw_gen={} -> {}",
-                slot_idx,
-                proto_str,
-                src_ip & 0xFF,
-                src_port,
-                dst_ip & 0xFF,
-                dst_port,
-                shard_id,
-                flow_id,
-                pkts,
-                state_name(state),
-                fw_gen,
-                if verdict == Verdict::Allow { "ALLOW" } else { "DROP" }
-            );
-
-            if verdict == Verdict::Allow {
-                pool.ct_allowed.fetch_add(1, Ordering::Relaxed);
-                let dec = ConntrackDecision {
-                    slot_idx: desc.slot_idx,
-                    eth_offset: desc.eth_offset,
-                    eth_len: desc.eth_len,
-                    flow_id,
-                    shard_id,
-                    proto,
-                    state: state as u8,
-                    verdict: verdict as u8,
-                    src_ip,
-                    dst_ip,
-                    src_port,
-                    dst_port,
-                    payload_offset: payload_off as u16,
-                    payload_len: payload_len as u16,
-                };
-                while pool.ct_to_posix.try_push(dec).is_err() {
+                while pool.ct_to_posix.try_push(decision).is_err() {
                     sys_yield();
                 }
             } else {
                 pool.ct_dropped.fetch_add(1, Ordering::Relaxed);
-                while pool.ct_free_to_nic.try_push(desc.slot_idx).is_err() {
-                    sys_yield();
+                // Only real slots can be returned to the NIC.
+                if pool.slots.get(desc.slot_idx as usize).is_some() {
+                    while pool.ct_free_to_nic.try_push(desc.slot_idx).is_err() {
+                        sys_yield();
+                    }
                 }
             }
         } else {

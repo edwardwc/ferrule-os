@@ -19,6 +19,98 @@ pub struct PacketDesc {
     pub cookie: u32,
 }
 
+impl PacketDesc {
+    pub fn frame<'a>(&self, pool: &'a PacketPool) -> Option<&'a [u8]> {
+        pool.frame(self.slot_idx, self.eth_offset, self.eth_len)
+    }
+}
+
+/// Validated offsets are relative to the beginning of the Ethernet frame.
+pub enum ParsedFrame {
+    Arp { payload_len: u16 },
+    Ipv4(Ipv4Packet),
+}
+
+pub struct Ipv4Packet {
+    pub src_ip: u32,
+    pub dst_ip: u32,
+    pub proto: u8,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub tcp_flags: u8,
+    pub payload_offset: u16,
+    pub payload_len: u16,
+}
+
+impl ParsedFrame {
+    pub fn parse(frame: &[u8]) -> Option<Self> {
+        let network = frame.get(14..)?;
+        match &frame[12..14] {
+            [0x08, 0x06] => {
+                network.get(..8)?;
+                let len = 8 + 2 * (usize::from(network[4]) + usize::from(network[5]));
+                network.get(..len)?;
+                Some(Self::Arp {
+                    payload_len: len as u16,
+                })
+            }
+            [0x08, 0x00] => Self::ipv4(network),
+            _ => None,
+        }
+    }
+
+    fn ipv4(ip: &[u8]) -> Option<Self> {
+        ip.get(..20)?;
+        let ihl = usize::from(ip[0] & 0x0f) * 4;
+        let fragment = u16::from_be_bytes([ip[6], ip[7]]);
+        if ip[0] >> 4 != 4 || ihl < 20 || fragment & !0x4000 != 0 {
+            return None;
+        }
+        let total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+        let transport = ip.get(ihl..total)?;
+        let proto = ip[9];
+        let (header_len, flags) = match proto {
+            6 => {
+                transport.get(..20)?;
+                let len = usize::from(transport[12] >> 4) * 4;
+                if len < 20 {
+                    return None;
+                }
+                (len, transport[13])
+            }
+            17 => {
+                transport.get(..8)?;
+                if usize::from(u16::from_be_bytes([transport[4], transport[5]])) != transport.len()
+                {
+                    return None;
+                }
+                (8, 0)
+            }
+            1 => (8, 0),
+            _ => return None,
+        };
+        let payload = transport.get(header_len..)?;
+        let (src_port, dst_port) = if proto == 1 {
+            (0, 0)
+        } else {
+            (
+                u16::from_be_bytes([transport[0], transport[1]]),
+                u16::from_be_bytes([transport[2], transport[3]]),
+            )
+        };
+        Some(Self::Ipv4(Ipv4Packet {
+            src_ip: u32::from_be_bytes(ip[12..16].try_into().ok()?),
+            dst_ip: u32::from_be_bytes(ip[16..20].try_into().ok()?),
+            proto,
+            src_port,
+            dst_port,
+            tcp_flags: flags,
+            payload_offset: (14 + ihl + header_len) as u16,
+            payload_len: payload.len() as u16,
+        }))
+    }
+}
+
 /// Flow states advance strictly monotonically (no cycles).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -160,6 +252,18 @@ pub const POOL_BYTES: usize = core::mem::size_of::<PacketPool>();
 pub const POOL_PAGES: usize = (POOL_BYTES + PAGE_SIZE - 1) / PAGE_SIZE;
 
 impl PacketPool {
+    fn frame(&self, slot_idx: u32, offset: u16, len: u16) -> Option<&[u8]> {
+        let slot = self.slots.get(slot_idx as usize)?;
+        let start = usize::from(offset);
+        slot.data.get(start..start + usize::from(len))
+    }
+
+    pub fn payload(&self, decision: &ConntrackDecision) -> Option<&[u8]> {
+        let frame = self.frame(decision.slot_idx, decision.eth_offset, decision.eth_len)?;
+        let start = usize::from(decision.payload_offset);
+        frame.get(start..start + usize::from(decision.payload_len))
+    }
+
     pub fn init(&self, phys_base: u64) {
         self.phys_base.store(phys_base, Ordering::Relaxed);
         self.nic_rx_count.store(0, Ordering::Relaxed);
@@ -183,5 +287,65 @@ impl PacketPool {
     #[inline]
     pub fn slot_phys(&self, slot_idx: usize) -> u64 {
         self.phys_base.load(Ordering::Relaxed) + Self::slot_offset(slot_idx) as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv4_and_tcp_options_set_payload_bounds() {
+        let mut frame = [0; 80];
+        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        frame[14] = 0x46;
+        frame[16..18].copy_from_slice(&51u16.to_be_bytes());
+        frame[23] = 6;
+        frame[38..42].copy_from_slice(&[0, 80, 1, 0]);
+        frame[50] = 0x60;
+        frame[62..65].copy_from_slice(b"abc");
+        let Some(ParsedFrame::Ipv4(packet)) = ParsedFrame::parse(&frame) else {
+            panic!("expected TCP");
+        };
+        assert_eq!((packet.src_port, packet.dst_port), (80, 256));
+        assert_eq!((packet.payload_offset, packet.payload_len), (62, 3));
+        for len in 0..65 {
+            assert!(ParsedFrame::parse(&frame[..len]).is_none());
+        }
+        frame[50] = 0x70;
+        assert!(ParsedFrame::parse(&frame).is_none());
+    }
+
+    #[test]
+    fn udp_requires_consistent_lengths_and_unfragmented_ip() {
+        let mut frame = [0; 60];
+        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        frame[14] = 0x45;
+        frame[17] = 28;
+        frame[23] = 17;
+        frame[39] = 8;
+        let Some(ParsedFrame::Ipv4(packet)) = ParsedFrame::parse(&frame) else {
+            panic!("expected UDP");
+        };
+        assert_eq!(packet.payload_len, 0);
+        frame[20] = 0x20;
+        assert!(ParsedFrame::parse(&frame).is_none());
+        frame[20] = 0;
+        frame[39] = 9;
+        assert!(ParsedFrame::parse(&frame).is_none());
+    }
+
+    #[test]
+    fn echo_payload_ends_before_ethernet_padding() {
+        let mut frame = [0; 60];
+        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        frame[14] = 0x45;
+        frame[17] = 43;
+        frame[23] = 1;
+        frame[42..57].copy_from_slice(b"ferrule-ping-v1");
+        let Some(ParsedFrame::Ipv4(packet)) = ParsedFrame::parse(&frame) else {
+            panic!("expected ICMP");
+        };
+        assert_eq!((packet.payload_offset, packet.payload_len), (42, 15));
     }
 }

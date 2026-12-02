@@ -4,7 +4,7 @@
 #[cfg(not(test))]
 use core::{panic::PanicInfo, sync::atomic::Ordering};
 #[cfg(not(test))]
-use shared::packet::{ConntrackDecision, PacketPool, READY_NIC, READY_POSIX, STAGE_ALL_DONE, STAGE_CT_DONE};
+use shared::packet::{PacketPool, READY_NIC, READY_POSIX, STAGE_ALL_DONE, STAGE_CT_DONE};
 #[cfg(not(test))]
 use shared::syscall::{
     current_cpl, sys_cap_find_shmem, sys_exit, sys_get_pid, sys_shmem_map, sys_yield,
@@ -207,18 +207,6 @@ impl PosixSandbox {
         }
     }
 
-    #[cfg(not(test))]
-    fn recv_zero_copy<'a>(
-        &self,
-        pool: &'a PacketPool,
-        dec: &ConntrackDecision,
-    ) -> &'a [u8] {
-        let slot = &pool.slots[dec.slot_idx as usize];
-        let start = dec.eth_offset as usize + dec.payload_offset as usize;
-        let end = start + dec.payload_len as usize;
-        &slot.data[start..end]
-    }
-
     fn free_fd(&self) -> Result<usize, i32> {
         self.fds[3..]
             .iter()
@@ -349,50 +337,54 @@ pub extern "C" fn _start() -> ! {
     let mut delivered = 0u32;
     loop {
         if let Some(dec) = pool.ct_to_posix.try_pop() {
-            delivered += 1;
-            pool.posix_delivered.fetch_add(1, Ordering::Relaxed);
-            let payload = posix.recv_zero_copy(pool, &dec);
+            if let Some(payload) = pool.payload(&dec) {
+                delivered += 1;
+                pool.posix_delivered.fetch_add(1, Ordering::Relaxed);
 
-            if dec.proto == 0 {
-                posix.rx_arp += 1;
-                uprintln!(
-                    "[PSX R3] recv zero-copy ARP slot={} ptr={:#x} ({}B) from real QEMU virtio-net",
-                    dec.slot_idx,
-                    payload.as_ptr() as u64,
-                    payload.len()
-                );
-            } else if dec.proto == 1 {
-                posix.rx_icmp += 1;
-                let text = core::str::from_utf8(payload).unwrap_or("<binary>");
-                uprintln!(
-                    "[PSX R3] recv_zero_copy(icmp_fd={}) REAL ICMP Echo Reply from 10.0.2.2 slot={} ptr={:#x} ({}B): \"{}\"",
-                    icmp_sock,
-                    dec.slot_idx,
-                    payload.as_ptr() as u64,
-                    payload.len(),
-                    text
-                );
-                let _ = posix.fs.create_or_truncate("/tmp/ping.log", payload);
-            } else {
-                let text = core::str::from_utf8(payload).unwrap_or("<binary>");
-                let sock = if dec.proto == 6 {
-                    posix.rx_tcp += 1;
-                    tcp_sock
+                if dec.proto == 0 {
+                    posix.rx_arp += 1;
+                    uprintln!(
+                        "[PSX R3] recv zero-copy ARP slot={} ptr={:#x} ({}B) from real QEMU virtio-net",
+                        dec.slot_idx,
+                        payload.as_ptr() as u64,
+                        payload.len()
+                    );
+                } else if dec.proto == 1 {
+                    posix.rx_icmp += 1;
+                    let text = core::str::from_utf8(payload).unwrap_or("<binary>");
+                    uprintln!(
+                        "[PSX R3] recv_zero_copy(icmp_fd={}) REAL ICMP Echo Reply from 10.0.2.2 slot={} ptr={:#x} ({}B): \"{}\"",
+                        icmp_sock,
+                        dec.slot_idx,
+                        payload.as_ptr() as u64,
+                        payload.len(),
+                        text
+                    );
+                    let _ = posix.fs.create_or_truncate("/tmp/ping.log", payload);
                 } else {
-                    posix.rx_udp += 1;
-                    udp_sock
-                };
-                uprintln!(
-                    "[PSX R3] recv_zero_copy(fd={}) slot={} flow={:#x} ptr={:#x} ({}B): \"{}\"",
-                    sock,
-                    dec.slot_idx,
-                    dec.flow_id,
-                    payload.as_ptr() as u64,
-                    payload.len(),
-                    text
-                );
+                    let text = core::str::from_utf8(payload).unwrap_or("<binary>");
+                    let sock = if dec.proto == 6 {
+                        posix.rx_tcp += 1;
+                        tcp_sock
+                    } else {
+                        posix.rx_udp += 1;
+                        udp_sock
+                    };
+                    uprintln!(
+                        "[PSX R3] recv_zero_copy(fd={}) slot={} flow={:#x} ptr={:#x} ({}B): \"{}\"",
+                        sock,
+                        dec.slot_idx,
+                        dec.flow_id,
+                        payload.as_ptr() as u64,
+                        payload.len(),
+                        text
+                    );
+                }
             }
 
+            if pool.slots.get(dec.slot_idx as usize).is_none() {
+                continue;
+            }
             while pool.posix_free_to_nic.try_push(dec.slot_idx).is_err() {
                 sys_yield();
             }

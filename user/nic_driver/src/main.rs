@@ -236,18 +236,47 @@ impl VirtioNet {
         }
     }
 
+    /// Hand the completed frame to conntrack and retain only the link-layer metadata.
+    fn receive_frame(&mut self, pool: &PacketPool, cookie: u32) -> Option<(u16, [u8; 6])> {
+        let (slot_idx, dma_len) = self.poll_rx()?;
+        let desc = PacketDesc {
+            slot_idx,
+            eth_offset: VIRTIO_NET_HDR_LEN as u16,
+            eth_len: (dma_len as usize - VIRTIO_NET_HDR_LEN) as u16,
+            flags: 1,
+            cookie,
+        };
+        let frame = desc.frame(pool)?;
+        let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+        let source = frame[6..12].try_into().ok()?;
+        while pool.rx_to_ct.try_push(desc).is_err() {
+            sys_yield();
+        }
+        pool.nic_rx_count.fetch_add(1, Ordering::Relaxed);
+        uprintln!(
+            "[NIC R3] hardware DMA RX into dual-mapped slot={} len={} ethertype={:#06x} (zero-copy!)",
+            slot_idx, desc.eth_len, ethertype
+        );
+        Some((ethertype, source))
+    }
+
     /// Poll RX used ring for a real DMA-received packet from QEMU's virtual network.
     fn poll_rx(&mut self) -> Option<(u32, u32)> {
         unsafe {
             let used_idx_ptr = (self.rx_base + self.rx_used_off as u64 + 2) as *const u16;
             let used_ring = (self.rx_base + self.rx_used_off as u64 + 4) as *const VirtqUsedElem;
-            fence(Ordering::SeqCst);
             let used_idx = read_volatile(used_idx_ptr);
             if used_idx == self.rx_last_used {
                 return None;
             }
+            fence(Ordering::Acquire);
             let elem = read_volatile(used_ring.add((self.rx_last_used % self.rx_qsize) as usize));
             self.rx_last_used = self.rx_last_used.wrapping_add(1);
+            if elem.id >= u32::from(RX_BUFFERS)
+                || !(VIRTIO_NET_HDR_LEN as u32 + 14..=RX_BUFFER_BYTES).contains(&elem.len)
+            {
+                return None;
+            }
             Some((elem.id, elem.len))
         }
     }
@@ -460,27 +489,8 @@ pub extern "C" fn _start() -> ! {
 
         let mut gw_mac: Option<[u8; 6]> = None;
         for _ in 0..200 {
-            if let Some((slot_id, dma_len)) = n.poll_rx() {
-                let eth_len = (dma_len as usize).saturating_sub(VIRTIO_NET_HDR_LEN) as u16;
-                let frame = &pool.slots[slot_id as usize].data[VIRTIO_NET_HDR_LEN..];
-                let etype = u16::from_be_bytes([frame[12], frame[13]]);
-                let mut src_mac = [0u8; 6];
-                src_mac.copy_from_slice(&frame[6..12]);
-                gw_mac = Some(src_mac);
-                uprintln!(
-                    "[NIC R3] hardware DMA RX into dual-mapped slot={} len={} ethertype={:#06x} (zero-copy!)",
-                    slot_id,
-                    eth_len,
-                    etype
-                );
-                pool.nic_rx_count.fetch_add(1, Ordering::Relaxed);
-                let _ = pool.rx_to_ct.try_push(PacketDesc {
-                    slot_idx: slot_id,
-                    eth_offset: VIRTIO_NET_HDR_LEN as u16,
-                    eth_len,
-                    flags: 1, // HW DMA
-                    cookie: 0xAA00,
-                });
+            if let Some((0x0806, source)) = n.receive_frame(pool, 0xAA00) {
+                gw_mac = Some(source);
                 break;
             }
             sys_yield();
@@ -502,24 +512,7 @@ pub extern "C" fn _start() -> ! {
                 icmp_len
             );
             for _ in 0..200 {
-                if let Some((slot_id, dma_len)) = n.poll_rx() {
-                    let eth_len = (dma_len as usize).saturating_sub(VIRTIO_NET_HDR_LEN) as u16;
-                    let frame = &pool.slots[slot_id as usize].data[VIRTIO_NET_HDR_LEN..];
-                    let etype = u16::from_be_bytes([frame[12], frame[13]]);
-                    uprintln!(
-                        "[NIC R3] hardware DMA RX ICMP Echo Reply into dual-mapped slot={} len={} ethertype={:#06x} (zero-copy!)",
-                        slot_id,
-                        eth_len,
-                        etype
-                    );
-                    pool.nic_rx_count.fetch_add(1, Ordering::Relaxed);
-                    let _ = pool.rx_to_ct.try_push(PacketDesc {
-                        slot_idx: slot_id,
-                        eth_offset: VIRTIO_NET_HDR_LEN as u16,
-                        eth_len,
-                        flags: 1, // HW DMA
-                        cookie: 0xAA01,
-                    });
+                if n.receive_frame(pool, 0xAA01).is_some() {
                     break;
                 }
                 sys_yield();
